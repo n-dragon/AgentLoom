@@ -1,0 +1,8 @@
+{
+  "name": "AgentEngine Python",
+  "build": {
+    "dockerfile": "Dockerfile"
+  },
+  "remoteUser": "vscode",
+  "postCreateCommand": "python -m pip install --user -e '.[dev]'"
+}

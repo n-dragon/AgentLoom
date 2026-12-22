@@ -1,0 +1,28 @@
+[build-system]
+requires = ["hatchling>=1.26,<2"]
+build-backend = "hatchling.build"
+
+[project]
+name = "agentengine"
+version = "9.0.1"
+description = "A provider-agnostic infrastructure for isolated, durable and composable agent execution."
+requires-python = ">=3.12"
+license = { text = "Apache-2.0" }
+dependencies = ["pydantic>=2.12,<3"]
+
+[project.scripts]
+agentengine = "agentengine.cli:main"
+
+[project.optional-dependencies]
+dev = ["pytest>=8,<10", "mypy>=1.15,<2", "pytest-asyncio>=0.24,<2"]
+
+[tool.hatch.build.targets.wheel]
+packages = ["agentengine"]
+
+[tool.mypy]
+python_version = "3.12"
+strict = true
+warn_unreachable = true
+
+[tool.pytest.ini_options]
+testpaths = ["python_tests"]

@@ -1,0 +1,35 @@
+schema: spec-driven
+context: |
+  Projet AgentEngine : automatiser et faire passer à l'échelle l'usage de l'IA.
+  Lire AGENTS.md et agent.md avant tout travail. Conserver les instructions utilisateur explicites.
+  Les contrats Python normatifs se trouvent dans agentengine/contracts.py, ses modules publics et specs/README.md.
+  SPECIFICATION.md est l'index et le manifeste dérivé ; le code est dans agentengine/.
+  OpenSpec sert à préparer les changements ; son installation ne migre pas les contrats existants.
+  Les artefacts OpenSpec décrivent des deltas et référencent les contrats Python ; ne pas créer une source de vérité concurrente.
+  Les idées restent dans IDEA/, les décisions et approbations doivent être identifiables.
+  Une proposition, un plan ou un archivage ne vaut pas approbation ni preuve de livraison.
+  Les propositions et implémentations en PR sont autorisées sans aval préalable ; le merge exige l'accord explicite selon agent.md.
+  Séparer implémentation, intégration, publication et déploiement ; ne pas inventer de validations.
+  Garder secrets, logs bruts et état opérationnel hors du dépôt et des artefacts.
+  Produire les artefacts en français et rester concis.
+rules:
+  proposal:
+    - Lier le ticket GitHub et les idées existantes ; préciser besoin, périmètre, alternatives et référence de l'accord éventuel.
+  specs:
+    - Référencer précisément les changements attendus dans agentengine/contracts.py et specs/README.md, avec erreurs, invariants et recettes falsifiables.
+    - Ne pas recopier le modèle Python comme une définition concurrente en Markdown, ni recréer MODEL.md ou MODEL.yaml.
+  design:
+    - Distinguer décisions approuvées et arbitrages ouverts ; comparer arguments, objections et alternative de ne rien ajouter.
+  tasks:
+    - Ordonner contrats approuvés, recettes de haut niveau, implémentation, vérifications et manifeste dérivé.
+    - Réutiliser les commandes du dépôt ; fixtures et doublures sans secrets ni appels LLM réels dans la CI ordinaire.
+operations:
+  apply:
+    guidance:
+      - Appliquer uniquement le périmètre explicitement approuvé et suffisamment spécifié, selon agent.md.
+      - Mettre à jour les contrats Python canoniques avant le code ; préserver les travaux parallèles.
+      - Publier une petite PR vérifiable, avec journal et manifeste cohérents ; aucune fusion implicite.
+  archive:
+    guidance:
+      - Vérifier les preuves de livraison et conditions de fin de agent.md avant d'annoncer Terminé.
+      - Ne pas remplacer les contrats canoniques par les deltas OpenSpec ; aucune migration ou fusion automatique.

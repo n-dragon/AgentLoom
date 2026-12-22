@@ -1,0 +1,113 @@
+name: Python runtime (typed)
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  merge_group:
+    types: [checks_requested]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  python:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install the wheel and Python development dependencies
+        run: python -m pip install '.[dev]'
+      - name: Check typing from an installed package
+        shell: bash
+        run: |
+          set -euo pipefail
+          consumer_dir="$(mktemp -d)"
+          trap 'rm -rf -- "$consumer_dir"' EXIT
+          cp examples/python_hello_config.py "$consumer_dir/"
+          cd "$consumer_dir"
+          python -m mypy --strict python_hello_config.py
+      - name: Strict static type checking
+        run: python -m mypy agentengine python_tests
+      - name: Runtime validation tests
+        run: python -m pytest -q python_tests
+
+  public-api:
+    # ARCHITECTURE.md rule 7: the public API evolves by extension only (no removal, no modification).
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install Python package
+        run: python -m pip install -e '.[dev]'
+      - name: Snapshot matches the code
+        run: python tools/public_api.py --check specs/public-api.txt
+      - name: Extension only against the base branch
+        if: ${{ !contains(github.event.pull_request.labels.*.name, 'rupture-api') }}
+        env:
+          BASE_REF: ${{ github.base_ref }}
+        run: |
+          set -euo pipefail
+          if git cat-file -e "origin/$BASE_REF:specs/public-api.txt" 2>/dev/null; then
+            git show "origin/$BASE_REF:specs/public-api.txt" > "$RUNNER_TEMP/base-api.txt"
+            python tools/public_api.py --compare "$RUNNER_TEMP/base-api.txt" specs/public-api.txt
+          else
+            echo "No snapshot on $BASE_REF yet: nothing to compare."
+          fi
+
+  python-podman:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install local rootless Podman
+        run: sudo apt-get update && sudo apt-get install -y podman uidmap slirp4netns fuse-overlayfs
+      - name: Install Python package
+        run: python -m pip install -e '.[dev]'
+      - name: Build deterministic Python agent image
+        run: podman --remote=false build -f tests/fixtures/python-agent.Containerfile -t localhost/agentengine-python-fixture:test .
+      - name: Verify isolated Python Codex protocol end-to-end
+        env:
+          AGENT_ENGINE_PY_PODMAN: '1'
+        run: python -m pytest -q python_tests/test_real_podman.py
+
+  python-kubernetes:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Create ephemeral Kubernetes cluster
+        uses: helm/kind-action@v1.15.1
+        with:
+          cluster_name: agentengine-test
+      - name: Install Python package and fixture
+        run: python -m pip install -e '.[dev]'
+      - name: Build local fixture and load into kind
+        run: |
+          docker build -f tests/fixtures/python-agent.Containerfile -t agentengine-python-fixture:test .
+          kind load docker-image agentengine-python-fixture:test --name agentengine-test
+          kind_config="$(mktemp)"
+          trap 'rm -f -- "$kind_config"' EXIT
+          kind get kubeconfig --name agentengine-test > "$kind_config"
+          test -s "$kind_config"
+          kubectl --kubeconfig "$kind_config" create namespace agentengine-tests
+      - name: Real Kubernetes Python integration (Pod/Secret/recovery/cancellation)
+        env:
+          AGENT_ENGINE_PY_K8S: '1'
+        run: python -m pytest -q python_tests/test_real_kubernetes.py

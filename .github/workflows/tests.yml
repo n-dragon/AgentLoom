@@ -1,0 +1,33 @@
+name: Runner tests
+on:
+  push:
+  pull_request:
+  merge_group:
+    types: [checks_requested]
+permissions:
+  contents: read
+jobs:
+  offline-tests:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install Python package and tests
+        run: python -m pip install -e '.[dev]'
+      - name: Confirm no TypeScript or Bun sources remain
+        run: |
+          test -z "$(git ls-files '*.ts' '*.tsx' '*.mts' '*.cts')"
+          test ! -e package.json
+          test ! -e bun.lock
+          test ! -e bunfig.toml
+          test ! -e tsconfig.json
+          test ! -d impl
+      - name: Verify Python source manifest
+        run: python tools/regenerate.py --check SPECIFICATION.md
+      - name: Verify typing
+        run: python -m mypy agentengine python_tests
+      - name: Offline tests
+        run: python -m pytest -q python_tests
