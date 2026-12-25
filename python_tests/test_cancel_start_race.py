@@ -2,18 +2,20 @@
 from __future__ import annotations
 
 import asyncio
+from typing import cast
 from dataclasses import dataclass, field
 from pathlib import Path
 
 import pytest
 
 from agentengine import (
+    AgentQuota, WorkflowQuota,
     AgentDefinition, CLIEngine, EngineConfig, EngineRuntimeConfig,
     ModelDefinition, SecretRef, StrictModel, WorkflowAgentEngine,
     WorkflowContext, WorkflowDefinition,
 )
 from agentengine.agent.infrastructure.backends import AttemptStatus, BackendResult, ExecutionInstance, StartAttempt
-from agentengine.workflow.infrastructure.persistence import SubmissionSnapshot
+from agentengine.workflow.infrastructure.persistence import SubmissionSnapshot, WorkflowLedger
 
 
 class Input(StrictModel):
@@ -74,7 +76,7 @@ async def test_cancel_waits_for_remote_start_then_stops_and_cleans(tmp_path: Pat
     agent = AgentDefinition[Input, Output](
         id="agent", engine="codex", model="model",
         input_model=Input, output_model=Output,
-        run_timeout_ms=60_000,
+        quota=AgentQuota(timeout_ms=60_000),
         allowed_secrets=(SecretRef(id="CODEX_API_KEY"),),
     )
     engine.register_engine(CLIEngine(EngineConfig(
@@ -90,7 +92,7 @@ async def test_cancel_waits_for_remote_start_then_stops_and_cleans(tmp_path: Pat
         return await ctx.step.agent("agent", agent, ctx.input)
 
     engine.register_workflow(WorkflowDefinition[Input, Output](
-        id="race", version="1", run_timeout_ms=60_000,
+        id="race", version="1", quota=WorkflowQuota(timeout_ms=60_000),
         input_model=Input, output_model=Output, handler=handler,
     ))
     await engine.start()
@@ -112,7 +114,7 @@ async def test_cancel_waits_for_remote_start_then_stops_and_cleans(tmp_path: Pat
         assert backend.calls == ["start-enter", "start-done", "stop", "cleanup"]
         assert backend.active == set()
         assert engine.ledger.get_run(run_id).status == "cancelled"  # type: ignore[union-attr]
-        row = engine._require_ledger()._db.execute(
+        row = cast(WorkflowLedger, engine._require_ledger())._db.execute(
             "SELECT status FROM wf_imperative_attempts WHERE run_id=?", (run_id,),
         ).fetchone()
         assert row is not None and row["status"] == "discarded"

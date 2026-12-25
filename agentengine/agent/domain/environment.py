@@ -17,6 +17,10 @@ from .mounts import AgentBindMount
 
 WORKSPACE = "/workspace"
 GATE_FILE = "/tmp/agentengine-gate"
+# Files whose destination starts with this folder are delivered in PRIVATE_INPUTS, outside
+# the workspace: neither a repository nor the preparation checking it out replaces them (config du workspace chargée par Claude Code, permissions OpenCode ouvertes par défaut).
+PRIVATE_PREFIX = ".agentengine"
+PRIVATE_INPUTS = "/tmp/agentengine-inputs"
 INPUT_ARCHIVE_MAX = 64 * 1024 * 1024
 INPUT_ENTRIES_MAX = 20_000
 _CPU = re.compile(r"^[1-9][0-9]{0,5}m?$")

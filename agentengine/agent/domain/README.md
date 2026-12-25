@@ -15,9 +15,8 @@ class AgentDefinition {
     output_model
     prompt
     engine_options
-    run_timeout_ms
 }
-AgentDefinition --> "0..1" RetryPolicy : retry
+AgentDefinition --> "1" AgentQuota : quota
 AgentDefinition --> "0..*" SecretRef : allowed_secrets
 AgentDefinition --> "0..1" EnvironmentRef : environment
 AgentDefinition --> "0..*" SkillRef : skills
@@ -66,6 +65,24 @@ AttemptSessionSnapshot --> AttemptObservations : observations
 AttemptSessionSnapshot --> "0..1" ToolCallObservation : current_tool
 AttemptObservations --> "0..*" ToolCallObservation : tool_calls
 AttemptObservations --> "0..*" TranscriptEntry : transcript
+AttemptSessionSnapshot --> "0..1" PriorAttemptOutcomes : prior_attempt_outcomes
+PriorAttemptOutcomes --> "0..*" PriorToolCall : tool_calls
+PriorAttemptOutcomes ..> AttemptObservations : from_observations
+class ToolCallObservation {
+    tool
+    status
+    call_id
+    args_digest
+    result_excerpt
+}
+class PriorToolCall {
+    tool
+    call_id
+    args_digest
+    status: done | in_doubt
+    outcome
+    result_excerpt
+}
 class AttemptDiagnostic {
     model_id
     model_fallback
@@ -74,6 +91,6 @@ class AttemptDiagnostic {
 }
 ```
 
-Sources: [contracts.py](contracts.py), [observations.py](observations.py), [boundary.py](../application/boundary.py). Execution and observation objects correlate by attempt identity; no direct typed link connects AgentRequest and AttemptSessionSnapshot.
+Sources: [contracts.py](contracts.py), [observations.py](observations.py), [boundary.py](../application/boundary.py). Execution and observation objects correlate by attempt identity; no direct typed link connects AgentRequest and AttemptSessionSnapshot. `PriorAttemptOutcomes` (Conserver dans le journal les appels d'outils terminés d'une tentative d'agent interrompue, exposés à la reprise) is derived from the journaled observations of the previous failed attempt of the same step; the worker request carries it as `prior_attempt_outcomes`.
 
 All Pydantic domain models inherit [StrictModel](../../kernel/models.py); AgentDefinition, AttemptDiagnostic and AttemptSessionSnapshot are dataclasses. Exceptions, scalar aliases and validation helpers are omitted. No dependency on the workflow domain.

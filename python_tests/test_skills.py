@@ -7,6 +7,7 @@ import pytest
 from pydantic import ValidationError
 
 from agentengine import (
+    AgentQuota,
     AcpEngineConfig, AgentDefinition, CLIEngine, EngineConfig, EngineRuntimeConfig, HostCatalog,
     ModelDefinition, StrictModel, WorkflowAgentEngine,
 )
@@ -61,7 +62,7 @@ class _Backend:
 
 def _agent(*skills: str, environment: str | None = None) -> AgentDefinition[_In, _Out]:
     return AgentDefinition[_In, _Out](
-        id="a", engine="e", model="m", input_model=_In, output_model=_Out, run_timeout_ms=1000,
+        id="a", engine="e", model="m", input_model=_In, output_model=_Out, quota=AgentQuota(timeout_ms=1000),
         environment=EnvironmentRef(id=environment) if environment else None,
         skills=tuple(SkillRef(id=name) for name in skills),
     )
@@ -89,7 +90,7 @@ def test_skill_names_follow_agent_skills_and_are_unique() -> None:
         _agent("review", "review")
     with pytest.raises(TypeError):
         AgentDefinition[_In, _Out](
-            id="a", engine="e", input_model=_In, output_model=_Out, run_timeout_ms=1,
+            id="a", engine="e", input_model=_In, output_model=_Out, quota=AgentQuota(timeout_ms=1),
             skills=("review",),  # type: ignore[arg-type]
         )
 
@@ -117,6 +118,18 @@ async def test_skill_folders_join_the_named_environment_under_the_engine_skills_
         EnvironmentFile(source="/srv/skills/review", destination=".claude/skills/review"),
         EnvironmentFile(source="/srv/skills/pr-body", destination=".claude/skills/pr-body"),
     )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("skills", ((), ("review",)))
+async def test_an_environment_cannot_add_an_undeclared_skill(skills: tuple[str, ...]) -> None:
+    # config du workspace chargée par Claude Code, permissions OpenCode ouvertes par défaut: the folder the engine loads skills from holds only what a SkillRef names.
+    smuggled = AgentEnvironment(files=(EnvironmentFile(source="/srv/x", destination=".agentengine/skills/x"),))
+    backend = _Backend()
+    catalog = HostCatalog(environments={"env": smuggled}, skills={"review": "/srv/skills/review"})
+    refused = await _run(_runner(backend, catalog), _agent(*skills, environment="env"))
+    assert (refused.reason, refused.detail) == ("environment_resolve_failed", "reserved_destination")
+    assert backend.started == []
 
 
 @pytest.mark.asyncio
@@ -159,7 +172,7 @@ def test_engines_declare_where_they_load_skills() -> None:
         return CLIEngine(EngineConfig(id=provider, provider=provider, expected_version="1",  # type: ignore[arg-type]
                                       secret_env=("CODEX_API_KEY",)))
 
-    assert cli("claude-code").skills_dir == ".claude/skills"
+    assert cli("claude-code").skills_dir == ".agentengine/skills"  # outside the workspace (config du workspace chargée par Claude Code, permissions OpenCode ouvertes par défaut)
     assert cli("codex").skills_dir is None and cli("opencode").skills_dir is None
     assert AcpEngineConfig(id="x", executable="agent", expected_version="1").skills_dir is None
     assert AcpEngineConfig(id="x", executable="agent", expected_version="1", skills_dir=".agents/skills").skills_dir

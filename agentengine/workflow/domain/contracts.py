@@ -6,9 +6,39 @@ Dépend des contrats d'agent (une étape peut appeler un agent), jamais l'invers
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Awaitable, Callable, Generic, Protocol
+from typing import Awaitable, Callable, Generic, Protocol, TypeVar
+
+from pydantic import BaseModel, Field
 
 from ...agent.domain.contracts import AgentDefinition, AgentInputT, AgentOutputT, InputT, OutputT
+from ...kernel.models import StrictModel
+
+
+EventT = TypeVar("EventT", bound=BaseModel)
+
+
+@dataclass(frozen=True, slots=True)
+class Received(Generic[EventT]):
+    """The event accepted by a `wait_for_event`, revalidated by its model."""
+
+    value: EventT
+
+
+@dataclass(frozen=True, slots=True)
+class TimedOut:
+    """The recorded deadline was reached without an accepted event."""
+
+
+class WorkflowQuota(StrictModel):
+    """What one run may consume, sub-workflows included.
+
+    `timeout_ms` bounds the whole run. The budget sums what the run's agent attempts
+    reported (`AttemptUsage`); once reached, no new agent attempt starts. `None`: no cap.
+    """
+
+    timeout_ms: int = Field(ge=1)
+    max_tokens: int | None = Field(default=None, ge=1)  # input + output, all attempts
+    max_cost_usd: float | None = Field(default=None, gt=0, allow_inf_nan=False)
 
 
 @dataclass(frozen=True, slots=True)
@@ -49,6 +79,21 @@ class StepPort(Protocol):
 
     async def sleep(self, key: str, ms: int) -> None: ...
 
+    async def wait_for_event(
+        self,
+        key: str,
+        *,
+        event_model: type[EventT],
+        timeout_ms: int,
+        request: BaseModel | None = None,
+    ) -> Received[EventT] | TimedOut:
+        """Durable wait for an event the host delivers (Demande d'action humaine à l'initiative du workflow OU de l'agent, puis reprise durable), e.g. a human answer.
+
+        `request` is what the host shows to whoever answers. When a run only waits
+        for events, it releases its slot and resumes by replay.
+        """
+        ...
+
     async def workflow(
         self,
         key: str,
@@ -65,7 +110,7 @@ class StepPort(Protocol):
 class WorkflowDefinition(Generic[InputT, OutputT]):
     id: str
     version: str
-    run_timeout_ms: int
+    quota: WorkflowQuota
     input_model: type[InputT]
     output_model: type[OutputT]
     handler: Callable[[WorkflowContext[InputT]], Awaitable[OutputT]]
@@ -74,5 +119,5 @@ class WorkflowDefinition(Generic[InputT, OutputT]):
     def __post_init__(self) -> None:
         if not self.id.strip() or not self.version.strip():
             raise ValueError("workflow id and version must be nonempty")
-        if self.run_timeout_ms < 1:
-            raise ValueError("run_timeout_ms must be positive")
+        if not isinstance(self.quota, WorkflowQuota):
+            raise TypeError("quota must be a WorkflowQuota")

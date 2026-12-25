@@ -27,8 +27,10 @@ from ..application.ports import ExecutionBackend as ExecutionBackend
 from ..application.ports import ExecutionInstance as ExecutionInstance
 from ..application.ports import ResultStatus as ResultStatus
 from ..application.ports import StartAttempt as StartAttempt
-from ..domain.environment import WORKSPACE, AgentEnvironment
+from ..application.ports import SteerRefused
+from ..domain.environment import PRIVATE_PREFIX, WORKSPACE, AgentEnvironment
 from .environment_archive import build_input_archive, cpu_cores, memory_bytes
+from . import steering
 from .mounts import (
     KubernetesBackendConfig, PodmanBackendConfig, resolved_agent_mounts, validate_agent_mounts,
 )
@@ -294,8 +296,9 @@ async def _prepare(backend: _Preparing, attempt_id: str, spec: AgentEnvironment,
             if status != "pending" or loop.time() >= deadline:
                 raise EnvironmentPrepareError("environment_start_failed")
             await asyncio.sleep(0.5)
+        private = any(item.destination.startswith(f"{PRIVATE_PREFIX}/") for item in spec.files)
         if archive is not None and await backend._exec(
-            attempt_id, (*_BOOTSTRAP, "unpack"), stdin=archive, timeout_s=300,
+            attempt_id, (*_BOOTSTRAP, "unpack-private" if private else "unpack"), stdin=archive, timeout_s=300,
         ) != 0:
             raise EnvironmentPrepareError("environment_input_transfer_failed")
         for command in spec.prepare:
@@ -318,6 +321,34 @@ async def _prepare(backend: _Preparing, attempt_id: str, spec: AgentEnvironment,
     # Past this point the engine may start: a failed `open` is ambiguous.
     if await backend._exec(attempt_id, (*_BOOTSTRAP, "open"), stdin=None, timeout_s=30) != 0:
         raise BackendError("backend_gate_failed")
+
+
+class _Steering(Protocol):
+    async def get_status(self, attempt_id: str) -> AttemptStatus: ...
+    async def _exec(
+        self, attempt_id: str, argv: tuple[str, ...], *, stdin: bytes | None, timeout_s: float,
+    ) -> int: ...
+
+
+async def _steer(backend: _Steering, attempt_id: str, message: str) -> None:
+    """Hand one steering message to the worker's inbox (Messages de guidage durables injectés dans une tentative d'agent en cours (steering mid-turn)), through `exec`.
+
+    Certain refusals, nothing delivered: an instance that is not running, a closed or
+    absent inbox (`not_active`), or a worker image that cannot steer (`unsupported`).
+    Any other failure leaves the delivery unknown (`BackendError`).
+    """
+    data = message.encode("utf-8")
+    if not data.strip() or len(data) > steering.MAX_MESSAGE_BYTES:
+        raise SteerRefused("unsupported")
+    if (await backend.get_status(attempt_id)).status != "running":
+        raise SteerRefused("not_active")
+    code = await backend._exec(attempt_id, (*_BOOTSTRAP, "steer"), stdin=data, timeout_s=30)
+    if code == steering.EXIT_CLOSED:
+        raise SteerRefused("not_active")
+    if code == steering.EXIT_INVALID:
+        raise SteerRefused("unsupported")
+    if code != 0:
+        raise BackendError("backend_steer_failed")
 
 
 def _input_archive(spec: AgentEnvironment | None, roots: tuple[str, ...]) -> bytes | None:
@@ -470,6 +501,9 @@ class PodmanBackend:
             return data.decode("utf-8")
         except UnicodeError:
             raise BackendError("backend_observation_invalid") from None
+
+    async def steer(self, attempt_id: str, message: str) -> None:
+        await _steer(self, attempt_id, message)
 
     async def stop(self, attempt_id: str, mode: Literal["graceful", "force"]) -> None:
         await self._inspect(attempt_id)
@@ -738,6 +772,9 @@ class KubernetesBackend:
     async def get_observations(self, attempt_id: str) -> str | None:
         data = await self._read(attempt_id, "/tmp/agentengine-observations.jsonl", OBSERVATIONS_MAX)
         return data.decode("utf-8") if data is not None else None
+
+    async def steer(self, attempt_id: str, message: str) -> None:
+        await _steer(self, attempt_id, message)
 
     async def stop(self, attempt_id: str, mode: Literal["graceful", "force"]) -> None:
         selector = "agentengine.attempt=" + _name(attempt_id).removeprefix("agentengine-")

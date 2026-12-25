@@ -1,6 +1,6 @@
 """Architecture rules of modular monolith, onion per module (Architecture cible — Onion Architecture et inversion des dépendances).
 
-Every file of `agentengine` belongs to a module (`agent`, `workflow`) and a layer
+Every file of `agentengine` belongs to a module (`agent`, `workflow`, `improvement`) and a layer
 (`domain`, `application`, `infrastructure`), or to the composition root. Imports
 point inwards. Known gaps are listed in `KNOWN_VIOLATIONS` and only shrink: a
 new gap fails, and so does a listed gap that no longer exists (ratchet).
@@ -16,9 +16,9 @@ import pytest
 
 PACKAGE = Path(__file__).resolve().parent.parent / "agentengine"
 LAYERS = ("domain", "application", "infrastructure")
-MODULES = ("agent", "workflow")
+MODULES = ("agent", "workflow", "improvement")  # a module may import the ones before it
 KERNEL = "kernel"  # shared base types, ids and errors: imported by all, imports nothing internal
-COMPOSITION = {"__init__.py", "engine.py", "cli.py"}
+COMPOSITION = {"__init__.py", "_exports.py", "engine.py", "cli.py"}
 DOMAIN_LIBRARIES = {"agentengine", "pydantic"}  # besides the non-technical standard library
 TECHNICAL = {"sqlite3", "subprocess", "tarfile", "fcntl", "selectors", "signal", "shutil", "socket"}
 
@@ -67,8 +67,8 @@ def allowed(source: Place, target: Place) -> str | None:
         return None
     if target.module is None:
         return f"{source.layer} imports the composition root"
-    if source.module == "agent" and target.module == "workflow":
-        return "agent imports workflow"
+    if source.module in MODULES and target.module in MODULES[MODULES.index(source.module) + 1:]:
+        return f"{source.module} imports {target.module}"
     if source.module != target.module and target.layer == "infrastructure":
         return "imports the infrastructure of another module"
     if LAYERS.index(target.layer) > LAYERS.index(source.layer):
@@ -179,6 +179,11 @@ def test_every_flat_layer_entry_exists() -> None:
     (Place("workflow", "infrastructure"), Place("agent", "infrastructure"),
      "imports the infrastructure of another module"),
     (Place("agent", "domain"), Place("workflow", "domain"), "agent imports workflow"),
+    (Place("improvement", "domain"), Place("workflow", "domain"), None),
+    (Place("improvement", "application"), Place("workflow", "infrastructure"),
+     "imports the infrastructure of another module"),
+    (Place("workflow", "application"), Place("improvement", "domain"), "workflow imports improvement"),
+    (Place("agent", "domain"), Place("improvement", "domain"), "agent imports improvement"),
     (Place("agent", "infrastructure"), Place(None, "composition"), "infrastructure imports the composition root"),
     (Place("kernel", "domain"), Place(None, "composition"), "kernel imports another module"),
 ])

@@ -6,6 +6,7 @@ bounds provider output, and commits its result to a private /tmp file atomically
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import math
 import os
@@ -18,17 +19,26 @@ import sys
 import tempfile
 import time
 from pathlib import Path
-from typing import Callable, Mapping, cast
+from typing import IO, Callable, Mapping, Protocol, cast
 
-from ..domain.observations import MAX_JOURNAL_BYTES, MAX_JOURNAL_LINES, MAX_TOOL_CALLS
+from ..domain.environment import PRIVATE_INPUTS
+from ..domain.observations import MAX_JOURNAL_BYTES, MAX_JOURNAL_LINES, MAX_RESULT_EXCERPT, MAX_TOOL_CALLS, redact
 
 from pydantic import ValidationError
 
 from .acp import AcpClient, AcpError
-from .engines import WorkerRequest
+from .codex_app import CodexAppClient, CodexAppError
+from .engines import UNKNOWN_VERSION, WorkerRequest, package_version
+from .steering import Inbox
 
 RESULT_FILE = Path("/tmp/agentengine-result.json")
+PRIVATE_SKILLS = Path(PRIVATE_INPUTS) / "skills"
 OBSERVATIONS_FILE = Path("/tmp/agentengine-observations.jsonl")
+STEER_INBOX = Path("/tmp/agentengine-steer")
+# Exit code published when the request itself is refused (image and host of different versions).
+REQUEST_REFUSED = 31
+# The workspace holds an OpenCode configuration, which OpenCode would execute (config du workspace chargée par Claude Code, permissions OpenCode ouvertes par défaut).
+WORKSPACE_CONFIG_REFUSED = 32
 MAX_VERSION = 4096
 MAX_DIAGNOSTIC = 65_536
 MAX_STDOUT = 67_108_864
@@ -60,6 +70,21 @@ def _contains_secret(value: object, secrets: tuple[str, ...]) -> bool:
     if isinstance(value, list):
         return any(_contains_secret(item, secrets) for item in value)
     return False
+
+
+# OpenCode allows most tools by default. Every known tool is named, not only "*",
+# as defence in depth should another configuration layer be merged into it (config du workspace chargée par Claude Code, permissions OpenCode ouvertes par défaut).
+OPENCODE_DEFAULT_PERMISSION = json.dumps({
+    "*": "deny",
+    **{tool: "deny" for tool in (
+        "bash", "edit", "write", "patch", "multiedit", "webfetch", "websearch", "codesearch",
+        "task", "skill", "todowrite", "todoread", "lsp", "external_directory", "doom_loop",
+    )},
+    **{tool: "allow" for tool in ("read", "glob", "grep", "list")},
+}, separators=(",", ":"))
+
+# Claude Code `--settings`: no hook runs, whatever the loaded sources declare (config du workspace chargée par Claude Code, permissions OpenCode ouvertes par défaut).
+CLAUDE_FLAG_SETTINGS = json.dumps({"disableAllHooks": True}, separators=(",", ":"))
 
 
 def _workdir(root: Path) -> Path:
@@ -96,11 +121,21 @@ def _safe_env(request: WorkerRequest, root: Path) -> tuple[dict[str, str], tuple
         home = root / "claude"
         home.mkdir(mode=0o700)
         env["CLAUDE_CONFIG_DIR"] = str(home)
+        # The agent's skills, and no other: one of the workspace could grant
+        # itself any tool with `allowed-tools` (config du workspace chargée par Claude Code, permissions OpenCode ouvertes par défaut).
+        (home / "skills").symlink_to(PRIVATE_SKILLS)
         env["CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC"] = "1"
         env["DISABLE_AUTOUPDATER"] = "1"
     if request.provider == "opencode":
+        # The workspace is not trusted (config du workspace chargée par Claude Code, permissions OpenCode ouvertes par défaut): neither its configuration, which would
+        # outrank `OPENCODE_CONFIG`, nor its instructions (`AGENTS.md`) are loaded.
+        # Not enough alone: see `_refuse_opencode_workspace_config`.
+        env["OPENCODE_DISABLE_PROJECT_CONFIG"] = "1"
         if request.config_path:
             env["OPENCODE_CONFIG"] = request.config_path
+        else:
+            # Without operator configuration nothing is granted but reading (config du workspace chargée par Claude Code, permissions OpenCode ouvertes par défaut).
+            env["OPENCODE_PERMISSION"] = OPENCODE_DEFAULT_PERMISSION
     for key in request.secret_env:
         secret = os.environ.get(key, "")
         if not secret.strip():
@@ -139,15 +174,18 @@ def _capture(
     executable: str, args: tuple[str, ...], cwd: Path, env: Mapping[str, str],
     limit: int, *, capture_diagnostic: bool = False,
     on_stdout: Callable[[bytes], None] | None = None,
+    session: _StdinSession | None = None,
 ) -> tuple[int, bytes, bytes]:
-    """Drain both streams while bounding retained output. Always reap the child."""
+    """Drain both streams while bounding retained output. Always reap the child.
+
+    With `session` (Messages de guidage durables injectés dans une tentative d'agent en cours (steering mid-turn)), the child's stdin is a pipe the session writes to and closes."""
     global _CHILD
     if _CANCELLED:
         raise WorkerFailure(26)
     try:
         _CHILD = subprocess.Popen(
             (executable,) + args,
-            cwd=cwd, env=dict(env), stdin=subprocess.DEVNULL,
+            cwd=cwd, env=dict(env), stdin=subprocess.PIPE if session is not None else subprocess.DEVNULL,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE if capture_diagnostic else subprocess.DEVNULL,
             start_new_session=True,
@@ -159,12 +197,17 @@ def _capture(
     output = bytearray()
     diagnostic = bytearray()
     try:
+        if session is not None:
+            assert proc.stdin is not None
+            session.start(proc.stdin)
         with selectors.DefaultSelector() as selector:
             selector.register(proc.stdout, selectors.EVENT_READ)
             if proc.stderr is not None:
                 selector.register(proc.stderr, selectors.EVENT_READ)
             while selector.get_map():
-                for key, _ in selector.select():
+                if session is not None:
+                    session.poll()
+                for key, _ in selector.select(SESSION_POLL_S if session is not None else None):
                     piece = os.read(key.fd, 65_536)
                     if not piece:
                         selector.unregister(key.fd)
@@ -174,6 +217,8 @@ def _capture(
                             raise WorkerFailure(24)
                         if on_stdout is not None:
                             on_stdout(piece)
+                        if session is not None:
+                            session.feed(piece)
                     else:
                         diagnostic.extend(piece[:MAX_DIAGNOSTIC + 1 - len(diagnostic)])
         code = proc.wait()
@@ -190,7 +235,122 @@ def _capture(
         proc.stdout.close()
         if proc.stderr is not None:
             proc.stderr.close()
+        if proc.stdin is not None:
+            _close_quietly(proc.stdin)
         _CHILD = None
+
+
+def _close_quietly(stream: IO[bytes]) -> None:
+    try:
+        stream.close()
+    except OSError:
+        pass
+
+
+class _StdinSession(Protocol):
+    def start(self, stdin: IO[bytes]) -> None: ...
+    def poll(self) -> None: ...
+    def feed(self, piece: bytes) -> None: ...
+
+
+# How often a steerable session looks at its inbox while the engine works (Messages de guidage durables injectés dans une tentative d'agent en cours (steering mid-turn)).
+SESSION_POLL_S = 0.2
+
+
+def _user_message(text: str) -> bytes:
+    """One Claude Code `stream-json` input line: a user message with one text block."""
+    return (json.dumps({"type": "user", "message": {"role": "user", "content": [
+        {"type": "text", "text": text}]}},
+        separators=(",", ":"), ensure_ascii=False) + "\n").encode()
+
+
+class _ClaudeSession:
+    """Claude Code `--input-format stream-json --replay-user-messages` session (Messages de guidage durables injectés dans une tentative d'agent en cours (steering mid-turn)).
+
+    The prompt is the first user message. While a turn runs, each steering message is
+    written to stdin as soon as it reaches the inbox: Claude Code takes it into the
+    running turn (or, if the turn ends meanwhile, starts the next turn with it) and
+    echoes it back (`isReplay`) once it is in the conversation. Only that echo counts
+    a message as applied (`steer_applied`), the evidence behind `confirmed`.
+    At a successful turn end (`result`) with every written message echoed, the inbox
+    is closed (its last messages still make one more turn) and stdin is closed, which
+    ends the session. A failed turn ends it at once.
+    """
+
+    def __init__(self, prompt: str, inbox: Inbox, applied: Callable[[int], None]):
+        self._prompt, self._inbox, self._applied = prompt, inbox, applied
+        self._stdin: IO[bytes] | None = None
+        self._buffer = bytearray()
+        self._unechoed = 0  # user messages written (prompt included) not yet echoed
+        self._echoed_steers = 0
+        self._prompt_echoed = False
+
+    def start(self, stdin: IO[bytes]) -> None:
+        self._stdin = stdin
+        self._write([self._prompt])
+
+    def poll(self) -> None:
+        """Mid-turn delivery: hand the messages received meanwhile to the running session."""
+        if self._stdin is not None:
+            self._write(self._inbox.take())
+
+    def _write(self, texts: list[str]) -> None:
+        for text in texts:
+            if self._stdin is None:
+                return
+            try:
+                self._stdin.write(_user_message(text))
+                self._stdin.flush()
+            except (OSError, ValueError):
+                self._end()
+                return
+            self._unechoed += 1
+
+    def _end(self) -> None:
+        if self._stdin is not None:
+            _close_quietly(self._stdin)
+            self._stdin = None
+        self._inbox.close()  # unread messages are dropped: certainly never handed over
+
+    def feed(self, piece: bytes) -> None:
+        self._buffer.extend(piece)
+        while (end := self._buffer.find(b"\n")) >= 0:
+            line = bytes(self._buffer[:end])
+            del self._buffer[:end + 1]
+            try:
+                event: object = json.loads(line) if len(line) <= 2_097_152 else None
+            except (ValueError, RecursionError):
+                continue
+            if not isinstance(event, dict):
+                continue
+            if event.get("type") == "user" and event.get("isReplay") is True:
+                self._echo()
+            elif event.get("type") == "result":
+                self._turn_end(event.get("is_error") is False)
+        if len(self._buffer) > 2_097_152:
+            self._buffer.clear()
+
+    def _echo(self) -> None:
+        if self._unechoed <= 0:
+            return
+        self._unechoed -= 1
+        if not self._prompt_echoed:  # the prompt is echoed first
+            self._prompt_echoed = True
+            return
+        self._echoed_steers += 1
+        self._applied(self._echoed_steers)
+
+    def _turn_end(self, succeeded: bool) -> None:
+        if self._stdin is None:
+            return
+        if not succeeded:
+            self._end()
+            return
+        if self._unechoed:
+            return  # written messages not yet taken: they make the next turn
+        self._write(self._inbox.take() or self._inbox.close())
+        if not self._unechoed:
+            self._end()
 
 
 def _write_cursor_permissions(request: WorkerRequest, work: Path) -> None:
@@ -224,6 +384,15 @@ def _prompt(request: WorkerRequest) -> str:
             "A previous attempt returned an output rejected by outputSchema. "
             "validationErrors lists each offending JSON Pointer and error type; fix them."
         )
+    if request.prior_attempt_outcomes is not None:
+        # Conserver dans le journal les appels d'outils terminés d'une tentative d'agent interrompue, exposés à la reprise: tool calls of the previous attempt of this step, ended without a valid output.
+        prompt["priorAttemptOutcomes"] = request.prior_attempt_outcomes.model_dump(mode="json")
+        prompt["priorAttemptInstruction"] = (
+            "A previous attempt of this task was interrupted. priorAttemptOutcomes lists the tool "
+            "calls it made: 'done' calls already took effect, 'in_doubt' calls may or may not have. "
+            "Check the current state before repeating a call that is not idempotent. "
+            "observations 'unavailable' means those calls are unknown, not that there were none."
+        )
     return json.dumps(prompt, separators=(",", ":"), ensure_ascii=False)
 
 
@@ -246,6 +415,14 @@ def _write_mcp_config(request: WorkerRequest, root: Path, env: Mapping[str, str]
     fd = os.open(root / "mcp.json", os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
     with os.fdopen(fd, "w") as file:
         json.dump(config, file)
+
+
+def _refuse_opencode_workspace_config(workdir: Path) -> None:
+    """OpenCode (1.19.5, 1.19.6) imports the plugins of the working directory whatever
+    `OPENCODE_DISABLE_PROJECT_CONFIG` or `OPENCODE_PURE` say: start nothing (config du workspace chargée par Claude Code, permissions OpenCode ouvertes par défaut).
+    shortcut: presence is refused, not only plugins; remove once OpenCode honours the flag."""
+    if any(os.path.lexists(workdir / name) for name in (".opencode", "opencode.json", "opencode.jsonc")):
+        raise WorkerFailure(WORKSPACE_CONFIG_REFUSED)
 
 
 def _argv(request: WorkerRequest, prompt: str, root: Path) -> tuple[str, ...]:
@@ -275,15 +452,24 @@ def _argv(request: WorkerRequest, prompt: str, root: Path) -> tuple[str, ...]:
         if request.agent_name is not None:
             result += ("--agent", request.agent_name)
         return result + (prompt,)
-    result = (
-        "-p", prompt, "--output-format", "stream-json", "--verbose",
+    # Messages de guidage durables injectés dans une tentative d'agent en cours (steering mid-turn): a steerable session reads its prompt, then steering messages, on stdin.
+    # `--replay-user-messages` echoes each one once in the conversation: the confirmation.
+    result = ("-p", "--input-format", "stream-json", "--replay-user-messages") if request.steer else (
+        "-p", prompt)
+    result += (
+        "--output-format", "stream-json", "--verbose",
         "--model", request.model, "--permission-mode", request.permission_mode,
     )
     if request.allowed_tools:
         result += ("--allowedTools", ",".join(request.allowed_tools))
-    if request.mcp_servers:
-        # Only the agent's servers: no user or project MCP configuration.
-        result += ("--mcp-config", str(root / "mcp.json"), "--strict-mcp-config")
+    # Only what the agent declares (config du workspace chargée par Claude Code, permissions OpenCode ouvertes par défaut): no workspace settings, hooks or `.mcp.json`.
+    # `user` is the fresh CLAUDE_CONFIG_DIR of the attempt, which holds the agent's
+    # skills (`_safe_env`). The MCP file is always given, empty without declared
+    # servers, so `--strict-mcp-config` always applies.
+    result += (
+        "--setting-sources", "user", "--settings", CLAUDE_FLAG_SETTINGS,
+        "--mcp-config", str(root / "mcp.json"), "--strict-mcp-config",
+    )
     return result
 
 
@@ -469,6 +655,107 @@ def _extract(request: WorkerRequest, raw: bytes, root: Path) -> str:
     return "".join(pieces)
 
 
+def _count(value: object) -> int:
+    if type(value) is not int or value < 0:
+        raise ValueError()
+    return value
+
+
+def _usage(provider: str, output: bytes) -> dict[str, int | float] | None:
+    """What the attempt consumed, read from the engine's own report.
+
+    Claude Code: the last `result` (`usage`, `total_cost_usd`, an estimate made by the
+    CLI). Codex: the sum of `turn.completed.usage`, tokens only. OpenCode: the sum of
+    `step_finish` parts (`tokens`, `cost`). Others report nothing measurable here.
+    Anything malformed: `None` (unknown), never a guess.
+    """
+    try:
+        events = _decode_events(output)
+    except WorkerFailure:
+        return None
+    try:
+        if provider == "claude-code":
+            results = [e for e in events if e.get("type") == "result"]
+            if not results:
+                return None
+            last = results[-1]
+            usage = last.get("usage")
+            cost = last.get("total_cost_usd")
+            if not isinstance(usage, dict) or type(cost) not in (int, float) or not 0 <= cast(float, cost) < 1e9:
+                return None
+            return {
+                "inputTokens": _count(usage.get("input_tokens")) + sum(_count(usage.get(name, 0)) for name in (
+                    "cache_creation_input_tokens", "cache_read_input_tokens")),
+                "outputTokens": _count(usage.get("output_tokens")),
+                "costUsd": float(cast(float, cost)),
+            }
+        if provider == "codex":
+            turns = [e.get("usage") for e in events if e.get("type") == "turn.completed"]
+            if not turns or not all(isinstance(u, dict) for u in turns):
+                return None
+            return {
+                "inputTokens": sum(_count(cast(dict[str, object], u).get("input_tokens")) for u in turns),
+                "outputTokens": sum(_count(cast(dict[str, object], u).get("output_tokens")) for u in turns),
+            }
+        if provider == "opencode":
+            parts = [e.get("part") for e in events if e.get("type") == "step_finish"]
+            if not parts or not all(isinstance(p, dict) and isinstance(p.get("tokens"), dict) for p in parts):
+                return None
+            tokens = [cast(dict[str, object], cast(dict[str, object], p)["tokens"]) for p in parts]
+            costs = [cast(dict[str, object], p).get("cost") for p in parts]
+            if not all(type(c) in (int, float) and 0 <= cast(float, c) < 1e9 for c in costs):
+                return None
+            cache = [t.get("cache", {}) for t in tokens]
+            if not all(isinstance(c, dict) for c in cache):
+                return None
+            return {
+                "inputTokens": sum(
+                    _count(t.get("input")) + _count(cast(dict[str, object], c).get("read", 0))
+                    + _count(cast(dict[str, object], c).get("write", 0)) for t, c in zip(tokens, cache)),
+                "outputTokens": sum(_count(t.get("output")) + _count(t.get("reasoning", 0)) for t in tokens),
+                "costUsd": float(sum(cast(float, c) for c in costs)),
+            }
+    except ValueError:
+        return None
+    return None
+
+
+def _first(record: dict[str, object], *keys: str) -> object:
+    """The first of `keys` present (not None) in a provider record."""
+    for key in keys:
+        if record.get(key) is not None:
+            return record[key]
+    return None
+
+
+def _args_digest(args: object, secrets: tuple[str, ...]) -> str | None:
+    """`sha256:` digest of the tool arguments (Conserver dans le journal les appels d'outils terminés d'une tentative d'agent interrompue, exposés à la reprise), never the arguments: canonical JSON,
+    secret values redacted before hashing so that the digest reveals nothing of them."""
+    if args is None:
+        return None
+    if isinstance(args, str):
+        try:  # Providers often pass JSON-encoded arguments: same digest as the object.
+            args = json.loads(args)
+        except ValueError:
+            pass
+    try:
+        canonical = json.dumps(args, sort_keys=True, separators=(",", ":"), ensure_ascii=False, default=str)
+    except (ValueError, TypeError, RecursionError):
+        return None
+    return "sha256:" + hashlib.sha256(_redact(canonical, secrets).encode("utf-8")).hexdigest()
+
+
+def _result_excerpt(result: object, secrets: tuple[str, ...]) -> str | None:
+    """Redacted at the source with the injected secret values, then bounded (Conserver dans le journal les appels d'outils terminés d'une tentative d'agent interrompue, exposés à la reprise)."""
+    if result is None:
+        return None
+    try:
+        text = _as_text(result)
+    except (ValueError, TypeError, RecursionError):
+        return None
+    return _redact(text, secrets)[:MAX_RESULT_EXCERPT] or None
+
+
 def _tool_event_consumer(
     request: WorkerRequest, emit: Callable[[dict[str, object]], None],
     secrets: tuple[str, ...] = (),
@@ -482,7 +769,7 @@ def _tool_event_consumer(
         return value if (isinstance(value, str) and _TOOL_NAME.fullmatch(value)
                          and not _contains_secret(value, secrets)) else "other"
 
-    def start(identity: str, name: object) -> None:
+    def start(identity: str, name: object, args: object = None) -> None:
         nonlocal sequence, exhausted
         if identity in started or exhausted:
             return
@@ -492,22 +779,32 @@ def _tool_event_consumer(
             return
         at = int(time.time() * 1000)
         started[identity] = (sequence, name_of(name))
-        emit({
+        event: dict[str, object] = {
             "v": 1, "kind": "tool_started", "seq": sequence,
             "tool": name_of(name), "at": at,
-        })
+        }
+        if identity.isprintable() and not _contains_secret(identity, secrets) and _redact(identity, ()) == identity:
+            event["callId"] = identity  # Provider call identity (Conserver dans le journal les appels d'outils terminés d'une tentative d'agent interrompue, exposés à la reprise), never the arguments.
+        digest = _args_digest(args, secrets)
+        if digest is not None:
+            event["argsDigest"] = digest
+        emit(event)
         sequence += 1
 
-    def finish(identity: str, success: bool | None) -> None:
+    def finish(identity: str, success: bool | None, result: object = None) -> None:
         pair = started.pop(identity, None)
         if pair is None:
             return
         seq, _tool = pair
-        emit({
+        event: dict[str, object] = {
             "v": 1, "kind": "tool_finished", "seq": seq,
             "status": "succeeded" if success is True else "failed" if success is False else "unknown",
             "at": int(time.time() * 1000),
-        })
+        }
+        excerpt = _result_excerpt(result, secrets)
+        if excerpt is not None:
+            event["resultExcerpt"] = excerpt
+        emit(event)
 
     def consume(event: dict[str, object]) -> None:
         kind = event.get("type")
@@ -518,25 +815,30 @@ def _tool_event_consumer(
                     not isinstance(key, str) or len(key) > 256):
                 return
             if event.get("sessionUpdate") == "tool_call":
-                start(key, event.get("name") if isinstance(event.get("name"), str) else event.get("kind"))
+                start(key, event.get("name") if isinstance(event.get("name"), str) else event.get("kind"),
+                      event.get("rawInput"))
             if event.get("status") in ("completed", "failed"):
-                finish(key, event.get("status") == "completed")
+                output = event.get("rawOutput")
+                finish(key, event.get("status") == "completed", output if output is not None else event.get("content"))
             return
         if request.provider == "cursor" and kind == "tool_call":
             key = event.get("call_id")
             if not isinstance(key, str) or len(key) > 256:
                 return
             subtype = event.get("subtype")
+            call = event.get("tool_call")
+            tool: object = "other"
+            detail: dict[str, object] = {}
+            if isinstance(call, dict):
+                tool_names = [k for k in call if k.endswith("ToolCall")]
+                if len(tool_names) == 1:
+                    tool = tool_names[0].removesuffix("ToolCall")
+                    inner = call[tool_names[0]]
+                    detail = inner if isinstance(inner, dict) else {}
             if subtype == "started":
-                call = event.get("tool_call")
-                tool: object = "other"
-                if isinstance(call, dict):
-                    tool_names = [k for k in call if k.endswith("ToolCall")]
-                    if len(tool_names) == 1:
-                        tool = tool_names[0].removesuffix("ToolCall")
-                start(key, tool)
+                start(key, tool, detail.get("args"))
             elif subtype == "completed":
-                finish(key, None)
+                finish(key, None, detail.get("result"))
         elif request.provider == "codex" and kind in ("item.started", "item.completed"):
             item = event.get("item")
             if not isinstance(item, dict) or item.get("type") not in (
@@ -548,9 +850,9 @@ def _tool_event_consumer(
                 return
             if kind == "item.started":
                 tool = item.get("name") if item.get("type") == "function_call" else item.get("type")
-                start(key, tool)
+                start(key, tool, _first(item, "arguments", "command", "query"))
             else:
-                finish(key, item.get("status") == "completed")
+                finish(key, item.get("status") == "completed", _first(item, "aggregated_output", "output", "result"))
         elif request.provider == "opencode" and kind == "tool_use":
             part = event.get("part")
             if not isinstance(part, dict):
@@ -560,9 +862,9 @@ def _tool_event_consumer(
                 return
             state = part.get("state")
             if identity not in started:
-                start(identity, part.get("tool"))
+                start(identity, part.get("tool"), state.get("input") if isinstance(state, dict) else None)
             if isinstance(state, dict) and state.get("status") in ("completed", "error"):
-                finish(identity, state.get("status") == "completed")
+                finish(identity, state.get("status") == "completed", _first(state, "output", "error"))
     return consume
 
 
@@ -584,6 +886,9 @@ class _ObservationJournal:
         self.size = 0
         self.lines = 0
         self.consume = _tool_event_consumer(request, self.emit, secrets)
+        # Streamed stdout, kept to read usage also when the attempt is cancelled
+        #; bounded by `_capture`'s limit, never written to disk.
+        self.stdout = bytearray()
         try:
             self.fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
         except OSError:
@@ -618,6 +923,7 @@ class _ObservationJournal:
     def feed(self, piece: bytes) -> None:
         # Cap individual records even when a provider never emits a newline.
         # Keep partial records across reads and discard oversized records until EOL.
+        self.stdout.extend(piece)
         if self.fd is None:
             return
         parts = piece.split(b"\n")
@@ -631,11 +937,14 @@ class _ObservationJournal:
             if index < len(parts) - 1:
                 self._record()
 
-    def finish(self, started: float) -> None:
+    def finish(self, started: float, usage: dict[str, int | float] | None = None) -> None:
         self._record()
-        self.emit({"v": 1, "kind": "session",
-                   "durationMs": max(0, int((time.time() - started) * 1000)),
-                   "at": int(time.time() * 1000)})
+        event: dict[str, object] = {"v": 1, "kind": "session",
+                                    "durationMs": max(0, int((time.time() - started) * 1000)),
+                                    "at": int(time.time() * 1000)}
+        if usage:
+            event["usage"] = usage
+        self.emit(event)
         self.close()
 
     def close(self) -> None:
@@ -653,17 +962,8 @@ MAX_TRANSCRIPT_ENTRIES = 300
 MAX_TRANSCRIPT_TEXT = 4000
 MAX_TRANSCRIPT_BYTES = 262_144
 _HEAD = 50  # on overflow: first entries + last entries, with one "note" in between
-_TOKEN = re.compile(
-    r"(gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|sk-[A-Za-z0-9_-]{20,}"
-    r"|eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,})"
-)
-
-
 def _redact(text: str, secrets: tuple[str, ...]) -> str:
-    for secret in sorted(secrets, key=len, reverse=True):
-        if secret:
-            text = text.replace(secret, "[REDACTED]")
-    return _TOKEN.sub("[REDACTED]", text)
+    return redact(text, secrets)
 
 
 def _as_text(value: object) -> str:
@@ -690,6 +990,8 @@ def _transcript_entries(provider: str, output: bytes, diagnostic: bytes) -> list
         if not isinstance(event, dict):
             continue
         kind = event.get("type")
+        if event.get("isReplay") is True:
+            continue  # Messages de guidage durables injectés dans une tentative d'agent en cours (steering mid-turn): echoed input (prompt, steering messages) is not agent output
         if provider in ("claude-code", "cursor") and kind in ("assistant", "user"):
             message = event.get("message")
             content = message.get("content") if isinstance(message, dict) else None
@@ -839,7 +1141,48 @@ def _finite_json_float(token: str) -> float:
 _ACP_FAILURES = {"auth": 28, "version": 21, "oversized": 24, "cancelled": 26}
 
 
-def _run_acp(request: WorkerRequest, root: Path, env: Mapping[str, str], journal: _ObservationJournal) -> str:
+def _steered(journal: _ObservationJournal) -> Callable[[int], None]:
+    """Record how many steering messages were handed to the engine so far (Messages de guidage durables injectés dans une tentative d'agent en cours (steering mid-turn))."""
+    def applied(count: int) -> None:
+        journal.emit({"v": 1, "kind": "steer_applied", "count": count, "at": int(time.time() * 1000)})
+    return applied
+
+
+def _follow_up(inbox: Inbox, applied: Callable[[int], None]) -> Callable[[], list[str]]:
+    """At a turn boundary: messages received meanwhile, else the last ones before closing.
+
+    Called only after a turn ended (`end_turn`): the messages of that turn are then
+    counted applied, the evidence behind `confirmed`."""
+    count = carried = 0
+
+    def next_texts() -> list[str]:
+        nonlocal count, carried
+        if carried:
+            count += carried
+            applied(count)
+        texts = inbox.take() or inbox.close()
+        carried = len(texts)
+        return texts
+    return next_texts
+
+
+def _reap(process: subprocess.Popen[bytes]) -> None:
+    """End of session: EOF first, so that the agent may exit by itself, then kill."""
+    if process.stdin is not None:
+        _close_quietly(process.stdin)
+    try:
+        process.wait(timeout=1)
+    except subprocess.TimeoutExpired:
+        process.kill()
+        process.wait()
+    if process.stdout is not None:
+        _close_quietly(process.stdout)
+
+
+def _run_acp(
+    request: WorkerRequest, root: Path, env: Mapping[str, str], journal: _ObservationJournal,
+    inbox: Inbox | None = None,
+) -> str:
     """One ACP session with the agent executable; returns the final assistant text (Moteur ACP (Agent Client Protocol) : le worker devient client ACP)."""
     global _CHILD
     if _CANCELLED:
@@ -862,26 +1205,53 @@ def _run_acp(request: WorkerRequest, root: Path, env: Mapping[str, str], journal
             cwd=str(_workdir(root)), prompt=_prompt(request), model=request.model,
             expected_version=request.expected_version, session_config=request.session_config,
             mcp_servers=_mcp_stdio_servers(request, env),
+            follow_up=_follow_up(inbox, _steered(journal)) if inbox is not None else None,
         )
     except AcpError as failure:
         if _CANCELLED:
             raise WorkerFailure(26) from None
         raise WorkerFailure(_ACP_FAILURES.get(failure.kind, 22)) from None
     finally:
-        if process.poll() is None:
-            process.kill()
-        process.wait()
-        for stream in (process.stdin, process.stdout):
-            if stream is not None:
-                try:
-                    stream.close()
-                except OSError:
-                    pass
+        _reap(process)
+
+
+_CODEX_APP_FAILURES = {"oversized": 24, "cancelled": 26, "failed": 23}
+
+
+def _run_codex_app(
+    request: WorkerRequest, root: Path, env: Mapping[str, str], journal: _ObservationJournal, inbox: Inbox,
+) -> str:
+    """One steerable Codex `app-server` session (Messages de guidage durables injectés dans une tentative d'agent en cours (steering mid-turn)); returns the final agent message."""
+    global _CHILD
+    if _CANCELLED:
+        raise WorkerFailure(26)
+    try:
+        _CHILD = subprocess.Popen(
+            (request.executable, "app-server"), cwd=_workdir(root), env=dict(env),
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+            start_new_session=True,
+        )
+    except (OSError, ValueError):
+        raise WorkerFailure(22) from None
+    process = _CHILD
+    try:
+        client = CodexAppClient(
+            process, take=inbox.take, close=inbox.close, on_event=journal.consume,
+            on_applied=_steered(journal), output_limit=MAX_STDOUT,
+        )
+        return client.run(cwd=str(_workdir(root)), prompt=_prompt(request), model=request.model,
+                          sandbox=request.sandbox)
+    except CodexAppError as failure:
+        if _CANCELLED:
+            raise WorkerFailure(26) from None
+        raise WorkerFailure(_CODEX_APP_FAILURES.get(failure.kind, 22)) from None
+    finally:
+        _reap(process)
 
 
 def run_worker(
     request: WorkerRequest, result_path: Path = RESULT_FILE,
-    observations_path: Path = OBSERVATIONS_FILE,
+    observations_path: Path = OBSERVATIONS_FILE, inbox_path: Path = STEER_INBOX,
 ) -> None:
     """Write only sanitized result envelope; never echo provider stdout or secrets."""
     result: dict[str, object] = {
@@ -892,14 +1262,25 @@ def run_worker(
     journal: _ObservationJournal | None = None
     # Kept outside the attempt directory for the opt-in transcript (Transcript optionnel des tentatives d'agent (opt-in par moteur, masqué, borné)), also on failure.
     output, diagnostic, secrets = b"", b"", cast(tuple[str, ...], ())
+    inbox: Inbox | None = None
     try:
         with tempfile.TemporaryDirectory(prefix="agentengine-worker-", dir="/tmp") as temp:
             root = Path(temp)
             env, secrets = _safe_env(request, root)
+            if request.provider == "opencode":
+                _refuse_opencode_workspace_config(_workdir(root))
             if request.provider == "acp":
                 # The agent version comes from the ACP handshake, not from `--version`.
                 journal = _ObservationJournal(observations_path, request, secrets)
-                text = _run_acp(request, root, env, journal)
+                inbox = Inbox(inbox_path) if request.steer else None
+                text = _run_acp(request, root, env, journal, inbox)
+            elif request.provider == "codex" and request.steer:
+                code, version, _ = _capture(request.executable, ("--version",), _workdir(root), env, MAX_VERSION)
+                if code != 0 or version.decode("utf-8", errors="replace").strip() != request.expected_version:
+                    raise WorkerFailure(21)
+                journal = _ObservationJournal(observations_path, request, secrets)
+                inbox = Inbox(inbox_path)
+                text = _run_codex_app(request, root, env, journal, inbox)
             else:
                 code, version, _ = _capture(request.executable, ("--version",), _workdir(root), env, MAX_VERSION)
                 if code != 0 or version.decode("utf-8", errors="replace").strip() != request.expected_version:
@@ -907,14 +1288,18 @@ def run_worker(
                 if request.cursor_permissions is not None:
                     _write_cursor_permissions(request, _workdir(root))
                 prompt = _prompt(request)
-                if request.mcp_servers:
+                if request.provider == "claude-code":
                     _write_mcp_config(request, root, env)
                 argv = _argv(request, prompt, root)
                 journal = _ObservationJournal(observations_path, request, secrets)
+                session: _ClaudeSession | None = None
+                if request.steer:  # claude-code only, checked by WorkerRequest
+                    inbox = Inbox(inbox_path)
+                    session = _ClaudeSession(prompt, inbox, _steered(journal))
                 code, output, diagnostic = _capture(
                     request.executable, argv, _workdir(root), env, MAX_STDOUT,
                     capture_diagnostic=request.provider == "cursor" or request.transcript,
-                    on_stdout=journal.feed,
+                    on_stdout=journal.feed, session=session,
                 )
                 if code != 0:
                     raise WorkerFailure(_provider_failure(request.provider, output, diagnostic))
@@ -939,14 +1324,21 @@ def run_worker(
         result["payload"] = None
         result["technicalExitCode"] = 22
     finally:
+        if inbox is not None:
+            inbox.close()  # later messages are refused; unread ones were never handed over
         if journal is not None:
             if request.transcript and not _CANCELLED:
                 # Opt-in (Transcript optionnel des tentatives d'agent (opt-in par moteur, masqué, borné)): redacted transcript, on success and failure alike.
                 for line in _transcript_lines(request.provider, output, diagnostic, secrets):
                     journal.emit(line)
-            journal.finish(started)
+            # Also when cancelled: steps already finished were consumed.
+            journal.finish(started, _usage(request.provider, bytes(journal.stdout)))
     if _CANCELLED:
         return  # Cancellation must never publish late success.
+    _write_result(result, result_path)
+
+
+def _write_result(result: dict[str, object], result_path: Path) -> None:
     tmp = result_path.with_suffix(result_path.suffix + ".tmp")
     with open(tmp, "x", encoding="utf-8") as file:
         os.chmod(tmp, 0o600)
@@ -956,11 +1348,41 @@ def run_worker(
     os.replace(tmp, result_path)
 
 
+def _refuse(raw: str, result_path: Path) -> None:
+    """Publish a certain failure for a request this worker does not understand.
+
+    Cause: the attempt image holds another version of AgentEngine than the host
+    (other `host_version`, or a request this worker cannot validate). Nothing
+    ran, so the host must read a failure (code 31), not wait for a missing result.
+    """
+    value: object = json.loads(raw)
+    if not isinstance(value, dict):
+        raise ValueError()
+    run_id, attempt_id = value.get("run_id"), value.get("attempt_id")
+    if not (isinstance(run_id, str) and run_id and isinstance(attempt_id, str) and attempt_id):
+        raise ValueError()
+    _write_result(
+        {"runId": run_id, "attemptId": attempt_id, "payload": None, "technicalExitCode": REQUEST_REFUSED},
+        result_path,
+    )
+
+
 def main() -> int:
     if len(sys.argv) != 2:
         return 2
     try:
         req = WorkerRequest.model_validate_json(sys.argv[1], strict=True)
+        # v0: exact match. A request without the field comes from a host older than this check.
+        own = package_version()
+        if "host_version" not in req.model_fields_set or req.host_version != own or own == UNKNOWN_VERSION:
+            raise ValueError("worker_version_mismatch")
+    except (ValidationError, ValueError):
+        try:
+            _refuse(sys.argv[1], RESULT_FILE)
+        except (ValueError, OSError):
+            pass  # Not even the identity is readable: nothing can be published.
+        return 1
+    try:
         signal.signal(signal.SIGTERM, _stop)
         run_worker(req)
         return 0

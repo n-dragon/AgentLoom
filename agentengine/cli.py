@@ -5,13 +5,12 @@ import argparse
 import asyncio
 import importlib.util
 import json
-import sqlite3
 import sys
 from pathlib import Path
 
 from .engine import WorkflowAgentEngine
 from .workflow.infrastructure.cutover import CutoverError, preflight_legacy_cutover, read_legacy_runs
-from .workflow.infrastructure.persistence import PYTHON_DATABASE_ID
+from .workflow.infrastructure.persistence import WorkflowLedger
 from .workflow.infrastructure.reports import build_workflow_runs_report, render_workflow_runs_html
 
 _USER_CONFIG_MODULE = "agentengine_user_config"
@@ -46,21 +45,9 @@ def _config_engine(path: Path) -> WorkflowAgentEngine:
 def _report(path: Path, *, limit: int) -> list[dict[str, object]]:
     if not 1 <= limit <= 500:
         raise ValueError("workflow_report_limit_invalid")
-    if not path.is_file():
-        raise ValueError("workflow_database_missing")
-    # Read-only URI: never open a TS/Bun database for writes.
-    database = sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True)
-    database.row_factory = sqlite3.Row
-    try:
-        if database.execute("PRAGMA application_id").fetchone()[0] != PYTHON_DATABASE_ID:
-            raise ValueError("workflow_python_database_required")
-        rows = database.execute(
-            "SELECT id,status,created_at,deadline_at FROM wf_runs "
-            "ORDER BY created_at DESC,id DESC LIMIT ?", (limit,),
-        ).fetchall()
-        return [dict(row) for row in rows]
-    finally:
-        database.close()
+    with WorkflowLedger.read_only(path) as ledger:
+        return [{"id": run.id, "status": run.status, "created_at": run.created_at, "deadline_at": run.deadline_at}
+                for run in ledger.runs(limit)]
 
 
 async def _run_once(
@@ -112,6 +99,8 @@ def main() -> int:
     detailed.add_argument("--limit", type=int, default=20)
     detailed.add_argument("--status", type=str, default=None)
     detailed.add_argument("--format", choices=("json", "html"), default="json")
+    detailed.add_argument("--steer-messages", action="store_true",
+                          help="include the text of steering messages (Messages de guidage durables injectés dans une tentative d'agent en cours (steering mid-turn)), a payload")
     cutover = subs.add_parser("cutover-check", help="audit an offline checkpointed TS SQLite snapshot (read-only)")
     cutover.add_argument("legacy_snapshot", type=Path)
     cutover.add_argument("--python-target", type=Path, default=None)
@@ -125,6 +114,7 @@ def main() -> int:
         elif args.command == "runs-report":
             full = build_workflow_runs_report(
                 args.database, limit=args.limit, status=args.status,
+                include_steer_messages=args.steer_messages,
             )
             if args.format == "html":
                 print(render_workflow_runs_html(full))

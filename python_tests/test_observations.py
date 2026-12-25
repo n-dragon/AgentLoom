@@ -7,6 +7,7 @@ from pathlib import Path
 
 import pytest
 
+from agentengine import AgentQuota, WorkflowQuota
 from agentengine.agent.domain.observations import (
     AttemptObservations, parse_observations, stored_observations,
 )
@@ -144,7 +145,7 @@ def test_agent_journal_persists_only_sanitized_metadata(
         )
         agent = AgentDefinition[Req, Res](
             id="reader", engine="codex", model="m", input_model=Req,
-            output_model=Res, run_timeout_ms=60_000,
+            output_model=Res, quota=AgentQuota(timeout_ms=60_000),
             allowed_secrets=(SecretRef(id="CODEX_API_KEY"),),
         )
         engine.register_model(ModelDefinition(
@@ -160,7 +161,7 @@ def test_agent_journal_persists_only_sanitized_metadata(
             return await ctx.step.agent("read", agent, ctx.input)
 
         engine.register_workflow(WorkflowDefinition[Req, Res](
-            id="w", version="1", run_timeout_ms=60_000,
+            id="w", version="1", quota=WorkflowQuota(timeout_ms=60_000),
             input_model=Req, output_model=Res, handler=handler,
         ))
         await engine.start()

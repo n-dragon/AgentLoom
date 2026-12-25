@@ -9,7 +9,7 @@ from typing import Awaitable, Callable, cast
 
 import pytest
 
-from agentengine import StrictModel, WorkflowContext, WorkflowDefinition
+from agentengine import StrictModel, WorkflowContext, WorkflowDefinition, WorkflowQuota
 from agentengine.workflow.infrastructure.persistence import SCHEMA_VERSION, AdmittableWorkflow, LedgerError, WorkflowLedger
 from agentengine.workflow.application.runtime import MAX_WORKFLOW_DEPTH, DurableSteps, StepError, execute_workflow_run
 
@@ -36,7 +36,7 @@ def _run(ledger: WorkflowLedger) -> str:
 def _wf(workflow_id: str, handler: object, version: str = "1",
         input_model: type[StrictModel] = Input) -> WorkflowDefinition[StrictModel, Output]:
     return WorkflowDefinition(
-        id=workflow_id, version=version, run_timeout_ms=90_000, input_model=input_model, output_model=Output,
+        id=workflow_id, version=version, quota=WorkflowQuota(timeout_ms=90_000), input_model=input_model, output_model=Output,
         handler=cast(Callable[[WorkflowContext[StrictModel]], Awaitable[Output]], handler),
     )
 
@@ -225,11 +225,12 @@ def test_v7_journal_migrates_to_workflow_steps(tmp_path: Path) -> None:
                 "INSERT INTO wf_imperative_attempts(id,run_id,step_key,n,status,started_at) VALUES(?,?,?,?,?,?)",
                 ("att", run_id, "a", 1, "running", "2026-11-21T00:00:00Z"))
     with sqlite3.connect(path) as db:  # Downgrade to the v7 CHECK, rows kept.
+        db.execute("DROP TABLE wf_event_waits")
         db.execute("PRAGMA foreign_keys=OFF")
         db.execute("PRAGMA legacy_alter_table=ON")  # keep the attempts FK text unchanged
         sql = db.execute("SELECT sql FROM sqlite_master WHERE name='wf_imperative_steps'").fetchone()[0]
         db.execute("ALTER TABLE wf_imperative_steps RENAME TO old_steps")
-        db.execute(sql.replace(",'workflow'", ""))
+        db.execute(sql.replace(",'workflow'", "").replace(",'wait_for_event'", ""))
         db.execute("INSERT INTO wf_imperative_steps SELECT * FROM old_steps")
         db.execute("DROP TABLE old_steps")
         db.execute("PRAGMA user_version=7")
@@ -366,11 +367,12 @@ def test_v8_migration_with_fk_violation_rolls_back(tmp_path: Path) -> None:
     with WorkflowLedger(path):
         pass
     with sqlite3.connect(path) as db:
+        db.execute("DROP TABLE wf_event_waits")
         db.execute("PRAGMA foreign_keys=OFF")
         db.execute("PRAGMA legacy_alter_table=ON")
         sql = db.execute("SELECT sql FROM sqlite_master WHERE name='wf_imperative_steps'").fetchone()[0]
         db.execute("ALTER TABLE wf_imperative_steps RENAME TO old_steps")
-        db.execute(sql.replace(",'workflow'", ""))
+        db.execute(sql.replace(",'workflow'", "").replace(",'wait_for_event'", ""))
         db.execute("DROP TABLE old_steps")
         db.execute(
             "INSERT INTO wf_imperative_attempts(id,run_id,step_key,n,status,started_at) "

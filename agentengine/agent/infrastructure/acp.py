@@ -156,11 +156,15 @@ class AcpClient:
         self, *, cwd: str, prompt: str, model: str, expected_version: str,
         session_config: Mapping[str, str] | None = None,
         mcp_servers: Sequence[Mapping[str, object]] = (),
+        follow_up: Callable[[], list[str]] | None = None,
     ) -> str:
         """initialize → session/new → (model, options) → session/prompt; returns the final assistant text.
 
         `session_config` maps session config option ids to values (e.g. `{"mode": "default"}`
         so that the agent asks before acting); each one is applied and verified before the prompt.
+        `follow_up` (Messages de guidage durables injectés dans une tentative d'agent en cours (steering mid-turn)) is asked at each turn boundary for the steering messages received
+        meanwhile; each non-empty answer is sent as the next prompt of the same session, and
+        the final text is that of the last turn.
         """
         hello = self.request("initialize", {
             "protocolVersion": PROTOCOL_VERSION,
@@ -177,10 +181,18 @@ class AcpClient:
         if not isinstance(session_id, str) or not session_id:
             raise AcpError("protocol")
         self._configure(session_id, session.get("configOptions"), model, dict(session_config or {}))
+        texts = [prompt]
+        while texts:
+            self._prompt(session_id, texts)
+            texts = follow_up() if follow_up is not None else []
+        return "".join(self._message)
+
+    def _prompt(self, session_id: str, texts: list[str]) -> None:
+        """One turn; its assistant text is left in `_message`."""
         self._message, self._message_closed, self._turn = [], False, session_id
         try:
             done = self.request("session/prompt", {
-                "sessionId": session_id, "prompt": [{"type": "text", "text": prompt}],
+                "sessionId": session_id, "prompt": [{"type": "text", "text": text} for text in texts],
             })
         finally:
             self._turn = None
@@ -189,7 +201,6 @@ class AcpClient:
             raise AcpError("cancelled")
         if reason != "end_turn":
             raise AcpError("refused")
-        return "".join(self._message)
 
     def _configure(self, session_id: str, options: object, model: str, config: dict[str, str]) -> None:
         """Apply the model and the engine's session options, then check them all together.

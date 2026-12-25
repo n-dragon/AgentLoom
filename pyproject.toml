@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "agentengine"
-version = "9.0.1"
+version = "10.0.0"
 description = "A provider-agnostic infrastructure for isolated, durable and composable agent execution."
 requires-python = ">=3.12"
 license = { text = "Apache-2.0" }
@@ -14,7 +14,10 @@ dependencies = ["pydantic>=2.12,<3"]
 agentengine = "agentengine.cli:main"
 
 [project.optional-dependencies]
-dev = ["pytest>=8,<10", "mypy>=1.15,<2", "pytest-asyncio>=0.24,<2"]
+# Messages de guidage durables injectés dans une tentative d'agent en cours (steering mid-turn): span of each steering call when the host installs OpenTelemetry.
+otel = ["opentelemetry-api>=1.20,<2"]
+dev = ["pytest>=8,<10", "mypy>=1.15,<2", "pytest-asyncio>=0.24,<2", "hypothesis>=6.100,<7", "freezegun>=1.5,<2",
+       "opentelemetry-sdk>=1.20,<2"]
 
 [tool.hatch.build.targets.wheel]
 packages = ["agentengine"]
@@ -24,5 +27,12 @@ python_version = "3.12"
 strict = true
 warn_unreachable = true
 
+[[tool.mypy.overrides]]
+# Acceptance test of Messages de guidage durables injectés dans une tentative d'agent en cours (steering mid-turn), not editable by the implementation: its `type: ignore[call-arg]`
+# on a `**dict[str, object]` call is unused for mypy, which accepts such an unpacking.
+module = ["test_agent_steer"]
+warn_unused_ignores = false
+
 [tool.pytest.ini_options]
 testpaths = ["python_tests"]
+

@@ -1,7 +1,7 @@
 """SQLite journal of one workflow run: the `RunJournal` port on the `WorkflowLedger` database.
 
 Each method is one `BEGIN IMMEDIATE` transaction (or one read). The SQL is the
-one the runtime ran inline before D-25; only its place changed.
+one the runtime ran inline before the layers; only its place changed.
 """
 from __future__ import annotations
 
@@ -9,7 +9,12 @@ import sqlite3
 from typing import TYPE_CHECKING, Literal, cast
 from uuid import uuid4
 
-from ..application.ports import AttemptRecord, JournalRefused, StepKind, StepRecord
+from ...agent.domain.observations import AttemptUsage, stored_observations
+from ..application.ports import (
+    AttemptRecord, EventWait, JournalRefused, SteerRecord, SteerStatus, StepKind, StepRecord,
+    ValidatedSignal, WaitResolution,
+)
+from .event_waits import SqliteEventWaits
 from .timestamps import timestamp
 
 if TYPE_CHECKING:
@@ -24,6 +29,20 @@ def _step(row: sqlite3.Row) -> StepRecord:
         agent_id=cast(str | None, row["agent_id"]), output_json=cast(str | None, row["output_json"]),
         failure_reason=cast(str | None, row["failure_reason"]),
         wake_at_ms=cast(int | None, row["wake_at_ms"]), model_plan=cast(str | None, row["model_plan"]),
+    )
+
+
+def attempt_record(row: sqlite3.Row) -> AttemptRecord:
+    return AttemptRecord(
+        id=cast(str, row["id"]), step_key=cast(str, row["step_key"]), status=cast(str, row["status"]),
+        model_id=cast(str | None, row["model_id"]),
+        model_fallback=bool(row["model_fallback"]) if row["model_fallback"] is not None else None,
+        technical_exit_code=cast(int | None, row["technical_exit_code"]),
+        failure_reason=cast(str | None, row["failure_reason"]),
+        cleaned_at=cast(str | None, row["cleaned_at"]),
+        observations_json=cast(str | None, row["observations_json"]),
+        environment_json=cast(str | None, row["environment_json"]),
+        ended_at=cast(str | None, row["ended_at"]),
     )
 
 
@@ -133,6 +152,57 @@ class SqliteRunJournal:
             )
             close_open_steps(self._db, self._run_id, "workflow_run_interrupted")
 
+    def suspend(self) -> None:
+        with self._ledger._transaction():
+            self._require_active()
+            self._db.execute("UPDATE wf_runs SET status='waiting' WHERE id=?", (self._run_id,))
+
+    def cancel(self) -> Literal["cancelled", "already_terminal", "not_found"]:
+        with self._ledger._transaction():
+            row = self._db.execute("SELECT status FROM wf_runs WHERE id=?", (self._run_id,)).fetchone()
+            if row is None:
+                return "not_found"
+            if row["status"] not in ("queued", "running", "waiting"):
+                return "already_terminal"
+            self._db.execute("UPDATE wf_runs SET status='cancelled' WHERE id=?", (self._run_id,))
+            abandon_local_code_attempts(self._db, self._run_id)
+            close_open_steps(self._db, self._run_id, "workflow_run_interrupted")
+        return "cancelled"
+
+    def expire(self) -> None:
+        # Run and local code-attempt transitions share one transaction. Remote
+        # attempts stay running until stop/cleanup is confirmed by the backend.
+        with self._ledger._transaction():
+            uncertain = self._db.execute(
+                "SELECT 1 FROM wf_imperative_attempts a "
+                "JOIN wf_imperative_steps s ON s.run_id=a.run_id AND s.step_key=a.step_key "
+                "WHERE a.run_id=? AND a.status IN ('running','unknown') "
+                "AND (s.kind='agent' OR s.idempotent=0) LIMIT 1",
+                (self._run_id,),
+            ).fetchone() is not None
+            changed = self._db.execute(
+                "UPDATE wf_runs SET status=? WHERE id=? AND status IN ('queued','running','waiting')",
+                ("indeterminate" if uncertain else "timed_out", self._run_id),
+            )
+            if changed.rowcount != 1:
+                return
+            abandon_local_code_attempts(self._db, self._run_id)
+            close_open_steps(self._db, self._run_id, "workflow_deadline_exceeded")
+            if uncertain:
+                self._db.execute(
+                    "UPDATE wf_imperative_runs SET failure_reason='step_outcome_unknown' WHERE run_id=?",
+                    (self._run_id,),
+                )
+
+    def fail(self, reason: str) -> None:
+        with self._ledger._transaction():
+            changed = self._db.execute(
+                "UPDATE wf_runs SET status='failed' WHERE id=? AND status IN ('queued','running','waiting')",
+                (self._run_id,),
+            )
+            if changed.rowcount == 1:
+                close_open_steps(self._db, self._run_id, reason)
+
     def has_model_plan(self) -> bool:
         return self._db.execute(
             "SELECT 1 FROM wf_imperative_steps WHERE run_id=? AND model_plan IS NOT NULL LIMIT 1",
@@ -174,6 +244,19 @@ class SqliteRunJournal:
                 (self._run_id, key, seq, kind, agent_id, digest, int(idempotent), max_attempts,
                  status, output_json, wake_at_ms),
             )
+
+    def begin_event_wait(self, key: str, *, seq: int, digest: str, timeout_ms: int) -> EventWait:
+        return SqliteEventWaits(self._ledger).begin(
+            self._run_id, key, seq=seq, digest=digest, timeout_ms=timeout_ms,
+        )
+
+    def event_wait(self, key: str) -> EventWait | None:
+        return SqliteEventWaits(self._ledger).get(self._run_id, key)
+
+    def settle_event_wait(
+        self, key: str, wait_id: str, signal: ValidatedSignal | None = None,
+    ) -> WaitResolution:
+        return SqliteEventWaits(self._ledger).settle(self._run_id, key, wait_id, signal)
 
     def commit_step(self, key: str, encoded: str, *, attempt_id: str | None) -> None:
         with self._ledger._transaction():
@@ -233,20 +316,27 @@ class SqliteRunJournal:
 
     # Attempts --------------------------------------------------------------
 
+    def usage(self) -> tuple[AttemptUsage, ...]:
+        rows = self._db.execute(
+            "SELECT observations_json FROM wf_imperative_attempts "
+            "WHERE run_id=? AND observations_json IS NOT NULL ORDER BY started_at, n",
+            (self._run_id,),
+        ).fetchall()
+        usages = (stored_observations(cast(str, row["observations_json"])).usage for row in rows)
+        return tuple(usage for usage in usages if usage is not None)
+
     def attempts(self, key: str) -> tuple[AttemptRecord, ...]:
         rows = self._db.execute(
-            "SELECT id,status,model_id,model_fallback,technical_exit_code,failure_reason,cleaned_at "
-            "FROM wf_imperative_attempts WHERE run_id=? AND step_key=? ORDER BY n",
+            "SELECT * FROM wf_imperative_attempts WHERE run_id=? AND step_key=? ORDER BY n",
             (self._run_id, key),
         ).fetchall()
-        return tuple(AttemptRecord(
-            id=cast(str, row["id"]), status=cast(str, row["status"]),
-            model_id=cast(str | None, row["model_id"]),
-            model_fallback=bool(row["model_fallback"]) if row["model_fallback"] is not None else None,
-            technical_exit_code=cast(int | None, row["technical_exit_code"]),
-            failure_reason=cast(str | None, row["failure_reason"]),
-            cleaned_at=cast(str | None, row["cleaned_at"]),
-        ) for row in rows)
+        return tuple(attempt_record(row) for row in rows)
+
+    def attempt(self, attempt_id: str) -> AttemptRecord | None:
+        row = self._db.execute(
+            "SELECT * FROM wf_imperative_attempts WHERE run_id=? AND id=?", (self._run_id, attempt_id),
+        ).fetchone()
+        return None if row is None else attempt_record(row)
 
     def _count(self, key: str) -> int:
         return cast(int, self._db.execute(
@@ -358,3 +448,67 @@ class SqliteRunJournal:
                     "UPDATE wf_imperative_attempts SET cleaned_at=? WHERE id=? AND status='failed'",
                     (timestamp(), attempt_id),
                 )
+
+    def discard_attempt(self, attempt_id: str) -> None:
+        with self._ledger._transaction():
+            self._db.execute(
+                "UPDATE wf_imperative_attempts SET status='discarded',ended_at=?,cleaned_at=? "
+                "WHERE run_id=? AND id=? AND status='running'",
+                (timestamp(), timestamp(), self._run_id, attempt_id),
+            )
+
+    # Steering (Messages de guidage durables injectés dans une tentative d'agent en cours (steering mid-turn)) -------------------------------------------------------
+
+    def request_steer(self, step_key: str, attempt_id: str, message: str) -> int | None:
+        with self._ledger._transaction():
+            cursor = self._db.execute(
+                "INSERT INTO wf_attempt_steers(run_id,step_key,attempt_id,status,message_text,requested_at) "
+                "SELECT ?,?,?,'requested',?,? WHERE EXISTS("
+                "SELECT 1 FROM wf_imperative_attempts a JOIN wf_runs r ON r.id=a.run_id "
+                "JOIN wf_imperative_steps s ON s.run_id=a.run_id AND s.step_key=a.step_key "
+                "WHERE a.run_id=? AND a.step_key=? AND a.id=? AND a.status='running' "
+                "AND s.kind='agent' AND r.status='running')",
+                (self._run_id, step_key, attempt_id, message, timestamp(), self._run_id, step_key, attempt_id),
+            )
+            return cursor.lastrowid if cursor.rowcount == 1 else None
+
+    def settle_steer(
+        self, seq: int, status: Literal["delivered", "refused", "unknown"], reason: str | None = None,
+    ) -> None:
+        with self._ledger._transaction():
+            self._db.execute(
+                "UPDATE wf_attempt_steers SET status=?,settled_at=?,reason=? "
+                "WHERE seq=? AND run_id=? AND status='requested'",
+                (status, timestamp(), reason, seq, self._run_id),
+            )
+
+    def confirm_steers(self, attempt_id: str, applied: int) -> None:
+        with self._ledger._transaction():
+            rows = self._db.execute(
+                "SELECT seq,status FROM wf_attempt_steers WHERE run_id=? AND attempt_id=? "
+                "AND status<>'refused' ORDER BY seq", (self._run_id, attempt_id),
+            ).fetchall()
+            confirmed: list[int] = []
+            for row in rows[:max(0, applied)]:
+                if row["status"] not in ("delivered", "confirmed"):
+                    break
+                if row["status"] == "delivered":
+                    confirmed.append(cast(int, row["seq"]))
+            now = timestamp()
+            for seq in confirmed:
+                self._db.execute(
+                    "UPDATE wf_attempt_steers SET status='confirmed',settled_at=? "
+                    "WHERE seq=? AND status='delivered'", (now, seq),
+                )
+
+    def steers(self, attempt_id: str) -> tuple[SteerRecord, ...]:
+        rows = self._db.execute(
+            "SELECT * FROM wf_attempt_steers WHERE run_id=? AND attempt_id=? ORDER BY seq",
+            (self._run_id, attempt_id),
+        ).fetchall()
+        return tuple(SteerRecord(
+            seq=cast(int, row["seq"]), step_key=cast(str, row["step_key"]),
+            attempt_id=cast(str, row["attempt_id"]), status=cast(SteerStatus, row["status"]),
+            requested_at=cast(str, row["requested_at"]), message=cast(str | None, row["message_text"]),
+            settled_at=cast(str | None, row["settled_at"]), reason=cast(str | None, row["reason"]),
+        ) for row in rows)

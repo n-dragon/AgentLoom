@@ -133,3 +133,51 @@ def test_report_reads_run_and_children_from_same_snapshot(
         assert (row.status, row.version) == ("completed", "1")
         step, = row.steps
         assert (step.status, step.attempts) == ("completed", 1)
+
+
+def test_report_hides_the_submission_of_a_run_not_admitted_from_a_direct_submission(tmp_path: Path) -> None:
+    path = tmp_path / "ledger.sqlite"
+    with WorkflowLedger(path) as ledger:
+        scope, key, workflow = '["legacy-event-v1","w"]', '"e1"', '"w"'
+        with ledger._transaction():
+            ledger._db.execute(
+                "INSERT INTO wf_submissions VALUES(?,?,1,?,'{}','[\"w\"]','2026-11-01T00:00:00.000Z')",
+                (scope, key, "0" * 64),
+            )
+            ledger._db.execute("INSERT INTO wf_submission_admissions VALUES(?,?,?,'pending',0)", (scope, key, workflow))
+            ledger._db.execute(
+                "INSERT INTO wf_runs VALUES('r1',?,?,?,'completed','2026-11-01T00:00:00.000Z',"
+                "'2026-11-01T01:00:00.000Z')", (scope, key, workflow),
+            )
+    row, = build_workflow_runs_report(path).runs
+    assert (row.workflow_run_id, row.workflow_id, row.submission_id) == ("r1", "w", None)
+
+
+def test_report_does_not_attach_a_direct_submission_that_only_shares_the_identifier(tmp_path: Path) -> None:
+    path = tmp_path / "ledger.sqlite"
+    with WorkflowLedger(path) as ledger:
+        ledger.record_submission("w", {}, submission_id="e1")
+        scope, key, workflow = '["legacy-event-v1","w"]', '"e1"', '"w"'
+        with ledger._transaction():
+            ledger._db.execute(
+                "INSERT INTO wf_submissions VALUES(?,?,1,?,'{}','[\"w\"]','2026-11-01T00:00:00.000Z')",
+                (scope, key, "0" * 64),
+            )
+            ledger._db.execute("INSERT INTO wf_submission_admissions VALUES(?,?,?,'pending',0)", (scope, key, workflow))
+            ledger._db.execute(
+                "INSERT INTO wf_runs VALUES('r1',?,?,?,'completed','2026-11-01T00:00:00.000Z',"
+                "'2026-11-01T01:00:00.000Z')", (scope, key, workflow),
+            )
+    row, = build_workflow_runs_report(path).runs
+    assert (row.workflow_run_id, row.submission_id) == ("r1", None)
+
+
+def test_snapshot_reopens_the_same_file_after_a_directory_change(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    with WorkflowLedger("ledger.sqlite") as ledger:
+        ledger.record_submission("w", {})
+        monkeypatch.chdir(tmp_path.parent)
+        with ledger.read_snapshot() as view:
+            assert len(view.due()) == 1

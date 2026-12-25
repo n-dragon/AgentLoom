@@ -8,6 +8,7 @@ from typing import Awaitable, Callable, cast
 
 import pytest
 
+from agentengine import AgentQuota, WorkflowQuota
 from agentengine import AgentDefinition, StrictModel, WorkflowContext, WorkflowDefinition
 from agentengine.agent.application.boundary import MAX_DIAGNOSTICS, ContractViolation, invoke_agent
 from agentengine import AgentRequest, ModelDefinition
@@ -34,7 +35,7 @@ class Output(StrictModel):
 
 AGENT = AgentDefinition[Input, Output](
     id="reviewer", engine="codex", input_model=Input,
-    output_model=Output, run_timeout_ms=1000,
+    output_model=Output, quota=AgentQuota(timeout_ms=1000),
 )
 
 
@@ -121,6 +122,7 @@ class FlakyRunner:
         self, definition: AgentDefinition[Input, Output], payload: Input,
         *, run_id: str, attempt_id: str, recover: bool = False,
         validation_errors: tuple[str, ...] = (), environment: object = None,
+        prior_attempt_outcomes: object = None,
     ) -> Output:
         self.hints.append(validation_errors)
         raw: object = {"value": "x", "items": []} if len(self.hints) == 1 else {"value": 2, "items": []}
@@ -139,7 +141,7 @@ async def test_retry_receives_previous_attempt_diagnostics_never_journaled(tmp_p
         return await ctx.step.agent("review", AGENT, ctx.input, max_attempts=2)
 
     definition = WorkflowDefinition(
-        id="W", version="1", run_timeout_ms=90_000, input_model=Input, output_model=Output,
+        id="W", version="1", quota=WorkflowQuota(timeout_ms=90_000), input_model=Input, output_model=Output,
         handler=cast(Callable[[WorkflowContext[Input]], Awaitable[Output]], handler),
     )
     runner = FlakyRunner()
@@ -163,7 +165,7 @@ async def test_exhausted_budget_still_fails_with_public_reason_only(tmp_path: Pa
         return await ctx.step.agent("review", AGENT, ctx.input, max_attempts=1)
 
     definition = WorkflowDefinition(
-        id="W", version="1", run_timeout_ms=90_000, input_model=Input, output_model=Output,
+        id="W", version="1", quota=WorkflowQuota(timeout_ms=90_000), input_model=Input, output_model=Output,
         handler=cast(Callable[[WorkflowContext[Input]], Awaitable[Output]], handler),
     )
     with WorkflowLedger(tmp_path / "db.sqlite") as ledger:

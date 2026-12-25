@@ -6,7 +6,7 @@ from pathlib import Path
 
 import pytest
 
-from agentengine import StrictModel, WorkflowContext, WorkflowDefinition
+from agentengine import StrictModel, WorkflowContext, WorkflowDefinition, WorkflowQuota
 from agentengine.agent.infrastructure.backends import AttemptStatus, BackendResult, ExecutionInstance, StartAttempt
 from agentengine.engine import EngineRuntimeConfig, WorkflowAgentEngine
 from agentengine.workflow.infrastructure.persistence import SubmissionSnapshot
@@ -61,11 +61,11 @@ async def test_queued_workflow_expires_while_other_workflow_holds_capacity(tmp_p
         NoBackend(),
     )
     engine.register_workflow(WorkflowDefinition[Input, Output](
-        id="hold", version="1", run_timeout_ms=10_000,
+        id="hold", version="1", quota=WorkflowQuota(timeout_ms=10_000),
         input_model=Input, output_model=Output, handler=holding_handler,
     ))
     engine.register_workflow(WorkflowDefinition[Input, Output](
-        id="short", version="1", run_timeout_ms=120,
+        id="short", version="1", quota=WorkflowQuota(timeout_ms=120),
         input_model=Input, output_model=Output, handler=short_handler,
     ))
     await engine.start()
@@ -112,7 +112,7 @@ async def test_previously_queued_expired_run_never_executes_after_restart(tmp_pa
         NoBackend(),
     )
     engine.register_workflow(WorkflowDefinition[Input, Output](
-        id="short", version="1", run_timeout_ms=120,
+        id="short", version="1", quota=WorkflowQuota(timeout_ms=120),
         input_model=Input, output_model=Output, handler=handler,
     ))
     await engine.start()

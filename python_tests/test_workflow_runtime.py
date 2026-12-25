@@ -9,6 +9,7 @@ from pathlib import Path
 
 import pytest
 
+from agentengine import AgentQuota, WorkflowQuota
 from agentengine import AgentDefinition, StrictModel, WorkflowContext, WorkflowDefinition
 from agentengine.workflow.infrastructure.persistence import SCHEMA_VERSION, AdmittableWorkflow, WorkflowLedger
 from agentengine.workflow.application.runtime import DurableSteps, StepError, execute_workflow_run
@@ -37,7 +38,7 @@ def _definition(
 ) -> WorkflowDefinition[Input, Output]:
     from typing import cast, Awaitable, Callable
     return WorkflowDefinition(
-        id=workflow_id, version=version, run_timeout_ms=90_000,
+        id=workflow_id, version=version, quota=WorkflowQuota(timeout_ms=90_000),
         input_model=Input, output_model=Output,
         handler=cast(Callable[[WorkflowContext[Input]], Awaitable[Output]], handler),
     )
@@ -92,7 +93,7 @@ async def test_typed_date_survives_commit_and_replay(tmp_path: Path) -> None:
         return value
 
     definition = WorkflowDefinition(
-        id="W", version="1", run_timeout_ms=90_000,
+        id="W", version="1", quota=WorkflowQuota(timeout_ms=90_000),
         input_model=Input, output_model=DatedOutput, handler=handler,
     )
     with WorkflowLedger(path) as ledger:
@@ -608,6 +609,7 @@ def test_schema_v1_to_current_migration_is_atomic_and_preserves_submissions(tmp_
     with WorkflowLedger(path) as ledger:
         ledger.record_submission("W", {"n": 4}, submission_id="existing")
     with sqlite3.connect(path) as db:
+        db.execute("DROP TABLE wf_event_waits")
         db.execute("DROP TABLE wf_imperative_attempts")
         db.execute("DROP TABLE wf_imperative_steps")
         db.execute("DROP TABLE wf_imperative_runs")
@@ -628,7 +630,7 @@ async def test_unavailable_agent_backend_is_fatal_even_if_handler_catches(
 ) -> None:
     agent = AgentDefinition[Input, Output](
         id="reviewer", engine="codex", input_model=Input,
-        output_model=Output, run_timeout_ms=1000,
+        output_model=Output, quota=AgentQuota(timeout_ms=1000),
     )
 
     async def handler(ctx: WorkflowContext[Input]) -> Output:
@@ -680,6 +682,7 @@ def test_model_fallback_migrates_previous_python_schema(tmp_path: Path) -> None:
     with WorkflowLedger(path) as ledger:
         ledger.record_submission("W", {"n": 4}, submission_id="existing")
     with sqlite3.connect(path) as db:
+        db.execute("DROP TABLE wf_event_waits")
         db.execute("ALTER TABLE wf_imperative_attempts DROP COLUMN model_id")
         db.execute("ALTER TABLE wf_imperative_attempts DROP COLUMN model_fallback")
         db.execute("ALTER TABLE wf_imperative_steps DROP COLUMN model_plan")
@@ -707,7 +710,7 @@ def _json_definition() -> WorkflowDefinition[JsonInput, JsonOutput]:
         return JsonOutput(labels=ctx.input.labels, due=ctx.input.due)
 
     return WorkflowDefinition(
-        id="J", version="1", run_timeout_ms=90_000,
+        id="J", version="1", quota=WorkflowQuota(timeout_ms=90_000),
         input_model=JsonInput, output_model=JsonOutput, handler=handler,
     )
 

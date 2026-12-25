@@ -7,7 +7,7 @@ from pathlib import Path
 
 import pytest
 
-from agentengine import StrictModel, WorkflowContext, WorkflowDefinition
+from agentengine import StrictModel, WorkflowContext, WorkflowDefinition, WorkflowQuota
 from agentengine.agent.infrastructure.backends import AttemptStatus, BackendResult, ExecutionInstance, StartAttempt
 from agentengine.cli import _report
 from agentengine.engine import EngineRuntimeConfig, WorkflowAgentEngine
@@ -48,7 +48,7 @@ def _engine(path: Path, handler: object, *, timeout_ms: int = 60_000) -> Workflo
         FakeBackend(),
     )
     engine.register_workflow(WorkflowDefinition[Input, Output](
-        id="w", version="1", run_timeout_ms=timeout_ms,
+        id="w", version="1", quota=WorkflowQuota(timeout_ms=timeout_ms),
         input_model=Input, output_model=Output,
         handler=cast(Callable[[WorkflowContext[Input]], Awaitable[Output]], handler),
     ))
@@ -182,7 +182,7 @@ async def test_cancel_closes_running_sub_workflow_steps(tmp_path: Path) -> None:
         return await ctx.step.code("blocked", ctx.input, blocked, output_model=Output)
 
     child_definition = WorkflowDefinition[Input, Output](
-        id="c", version="1", run_timeout_ms=60_000, input_model=Input, output_model=Output,
+        id="c", version="1", quota=WorkflowQuota(timeout_ms=60_000), input_model=Input, output_model=Output,
         handler=cast(Callable[[WorkflowContext[Input]], Awaitable[Output]], child),
     )
 

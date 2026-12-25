@@ -5,7 +5,7 @@ L'adaptateur CLI `claude-code` est déclaré avec `CLIEngine` et `EngineConfig` 
 ## Configuration typée
 
 ```python
-from agentengine import AgentDefinition, CLIEngine, EngineConfig, ModelDefinition, SecretRef, StrictModel
+from agentengine import AgentDefinition, AgentQuota, CLIEngine, EngineConfig, ModelDefinition, SecretRef, StrictModel
 
 class Request(StrictModel):
     question: str
@@ -31,7 +31,7 @@ agent = AgentDefinition[Request, Result](
     prompt="Analyse la requête et réponds en JSON conforme au schéma.",
     input_model=Request,
     output_model=Result,
-    run_timeout_ms=60_000,
+    quota=AgentQuota(timeout_ms=60_000),
     engine_options={"permissionMode": "plan", "allowedTools": ["Read", "Grep"]},
     allowed_secrets=(SecretRef(id="ANTHROPIC_API_KEY"),),
 )

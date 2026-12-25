@@ -1,4 +1,4 @@
-"""Skills named by the agent, resolved by the host (D-28).
+"""Skills named by the agent, resolved by the host.
 
 The agent only names a skill. The host knows where its files are (`ResolvedSkill`);
 the runtime copies them where the engine loads skills, before the engine starts.

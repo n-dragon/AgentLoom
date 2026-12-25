@@ -27,10 +27,11 @@ class SecretRef(StrictModel):
     id: str = Field(min_length=1)
 
 
-class RetryPolicy(StrictModel):
-    max_attempts: int = Field(ge=1)
-    initial_backoff_ms: int = Field(default=1000, ge=0)
-    max_backoff_ms: int = Field(default=60_000, ge=0)
+class AgentQuota(StrictModel):
+    """What one agent step may consume: time per attempt, number of attempts."""
+
+    timeout_ms: int = Field(ge=1)  # per attempt; the instance is stopped beyond it
+    max_attempts: int = Field(default=1, ge=1)  # attempts of one step, first included
 
 
 class ModelDefinition(StrictModel):
@@ -45,12 +46,11 @@ class AgentDefinition(Generic[InputT, OutputT]):
     engine: str
     input_model: type[InputT]
     output_model: type[OutputT]
-    run_timeout_ms: int
+    quota: AgentQuota
     model: str | None = None
     prompt: str | None = None
     engine_options: dict[str, object] | None = None
     allowed_secrets: tuple[SecretRef, ...] = ()
-    retry: RetryPolicy | None = None
     # What the agent needs, by name only: the host's EnvironmentResolver
     # turns it into image, resources, mounts, input files and preparation.
     environment: EnvironmentRef | None = None
@@ -62,8 +62,8 @@ class AgentDefinition(Generic[InputT, OutputT]):
     def __post_init__(self) -> None:
         if not self.id.strip() or not self.engine.strip():
             raise ValueError("agent id and engine must be nonempty")
-        if self.run_timeout_ms < 1:
-            raise ValueError("run_timeout_ms must be positive")
+        if not isinstance(self.quota, AgentQuota):
+            raise TypeError("quota must be an AgentQuota")
         if not issubclass(self.input_model, BaseModel):
             raise TypeError("input_model must be a Pydantic model")
         if not issubclass(self.output_model, BaseModel):

@@ -11,7 +11,8 @@ from typing import Awaitable, Callable, cast
 import pytest
 
 from agentengine import (
-    AgentDefinition, ModelDefinition, RetryPolicy, SecretRef, StrictModel,
+    WorkflowQuota,
+    AgentDefinition, ModelDefinition, AgentQuota, SecretRef, StrictModel,
     WorkflowContext, WorkflowDefinition,
 )
 from agentengine.agent.infrastructure.backends import AttemptNotStartedError, AttemptStatus, BackendResult, ExecutionInstance, StartAttempt
@@ -39,6 +40,7 @@ class Backend:
     invalid_first: bool = False
     first_technical_code: int = 0
     refuse_starts: int = 0
+    failed_exit: bool = False  # the worker process exited non-zero after writing its result
 
     async def start(self, request: StartAttempt) -> ExecutionInstance:
         self.launches.append(request)
@@ -50,7 +52,7 @@ class Backend:
         return ExecutionInstance("pod-id", request.attempt_id)
 
     async def get_status(self, attempt_id: str) -> AttemptStatus:
-        return AttemptStatus(attempt_id, "completed")
+        return AttemptStatus(attempt_id, "failed" if self.failed_exit else "completed")
 
     async def get_result(self, attempt_id: str) -> BackendResult | None:
         if self.crash_on_result:
@@ -95,9 +97,8 @@ def _ports(
     )
     agent = AgentDefinition[Request, Response](
         id="review", engine="codex", model="m", input_model=Request,
-        output_model=Response, run_timeout_ms=60_000,
+        output_model=Response, quota=AgentQuota(timeout_ms=60_000, max_attempts=retry),
         allowed_secrets=(SecretRef(id="CODEX_API_KEY"),),
-        retry=RetryPolicy(max_attempts=retry),
     )
     return runner, agent
 
@@ -106,7 +107,7 @@ def _workflow(agent: AgentDefinition[Request, Response]) -> WorkflowDefinition[R
     async def handler(ctx: WorkflowContext[Request]) -> Response:
         return await ctx.step.agent("review", agent, ctx.input)
     return WorkflowDefinition[Request, Response](
-        id="wf", version="1", run_timeout_ms=60_000,
+        id="wf", version="1", quota=WorkflowQuota(timeout_ms=60_000),
         input_model=Request, output_model=Response, handler=handler,
     )
 
@@ -242,11 +243,41 @@ async def test_provider_failure_never_switches_model_or_engine(tmp_path: Path, c
     assert [json.loads(item.argv[3])["model"] for item in backend.launches] == ["model-x"]
 
 
+@pytest.mark.asyncio
+async def test_request_refused_by_the_worker_is_a_certain_engine_failure_with_code_31(tmp_path: Path) -> None:
+    """Image of another version: the worker exits 1 after publishing code 31; the step fails, never indeterminate."""
+    backend = Backend(first_technical_code=31, failed_exit=True)
+    runner, agent = _ports(backend, resolver=Secrets())
+    with WorkflowLedger(tmp_path / "db.sqlite") as ledger:
+        rid = _run(ledger)
+        with pytest.raises(StepError, match="engine_failed"):
+            await execute_workflow_run(ledger, rid, _workflow(agent), runner)
+        step = DurableSteps(ledger, rid).snapshots()[0]
+        assert (step.status, step.attempts) == ("failed", ("failed",))
+        assert step.attempt_diagnostics[0].technical_exit_code == 31
+        assert ledger.get_run(rid).status != "indeterminate"  # type: ignore[union-attr]
+
+
 def test_agent_definition_has_no_fallback_fields() -> None:
     _, agent = _ports(Backend())
     for removed in ("fallback_models", "fallbacks"):
         with pytest.raises(TypeError):
             replace(agent, **{removed: ()})  # type: ignore[arg-type]
+
+
+def test_agent_quota_groups_timeout_and_attempts() -> None:
+    """one quota per agent; the former flat fields are gone, values are bounded."""
+    _, agent = _ports(Backend(), retry=2)
+    assert agent.quota == AgentQuota(timeout_ms=60_000, max_attempts=2)
+    assert AgentQuota(timeout_ms=1).max_attempts == 1
+    for removed in ("run_timeout_ms", "retry"):
+        with pytest.raises(TypeError):
+            replace(agent, **{removed: 1})  # type: ignore[arg-type]
+    with pytest.raises(TypeError):
+        replace(agent, quota={"timeout_ms": 1})  # type: ignore[arg-type]
+    for bad in ({"timeout_ms": 0}, {"timeout_ms": 1, "max_attempts": 0}, {"timeout_ms": 1, "backoff_ms": 5}):
+        with pytest.raises(ValueError):
+            AgentQuota.model_validate(bad)
 
 
 @pytest.mark.asyncio
@@ -296,7 +327,7 @@ async def test_fallback_plan_refuses_the_whole_run_before_any_branch_resumes(tmp
         )
         return reviewed
     parallel = WorkflowDefinition[Request, Response](
-        id="wf", version="1", run_timeout_ms=60_000,
+        id="wf", version="1", quota=WorkflowQuota(timeout_ms=60_000),
         input_model=Request, output_model=Response, handler=handler,
     )
     backend.crash_on_result = False

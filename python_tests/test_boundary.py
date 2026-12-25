@@ -8,6 +8,7 @@ import pytest
 from pydantic import Field
 
 from agentengine import (
+    AgentQuota,
     AgentDefinition, AgentRequest, ContractViolation, StrictModel, invoke_agent,
 )
 
@@ -38,7 +39,7 @@ class FakeTransport:
 
 AGENT = AgentDefinition[ReviewInput, ReviewOutput](
     id="reviewer", engine="codex", input_model=ReviewInput,
-    output_model=ReviewOutput, run_timeout_ms=60_000,
+    output_model=ReviewOutput, quota=AgentQuota(timeout_ms=60_000),
 )
 
 
@@ -126,7 +127,7 @@ async def test_typed_agent_date_is_validated_before_transport() -> None:
 
     definition = AgentDefinition[DatedInput, ReviewOutput](
         id="reviewer", engine="codex", input_model=DatedInput,
-        output_model=ReviewOutput, run_timeout_ms=60_000,
+        output_model=ReviewOutput, quota=AgentQuota(timeout_ms=60_000),
     )
     transport = FakeTransport({"passed": True, "findings": []})
     for malformed in ({"when": "2026-11-19"}, DatedInput.model_construct(when="2026-11-19")):
@@ -159,7 +160,7 @@ async def test_nonfinite_agent_result_is_rejected(raw: object) -> None:
 
     agent = AgentDefinition[ReviewInput, Score](
         id="scorer", engine="codex", input_model=ReviewInput,
-        output_model=Score, run_timeout_ms=60_000,
+        output_model=Score, quota=AgentQuota(timeout_ms=60_000),
     )
     with pytest.raises(ContractViolation, match="^contract_invalid$"):
         await invoke_agent(

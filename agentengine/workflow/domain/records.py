@@ -6,7 +6,7 @@ from typing import Literal
 
 AdmissionStatus = Literal["pending", "retrying", "admitted", "failed", "skipped"]
 RunStatus = Literal[
-    "queued", "running", "completed", "failed", "cancelled", "timed_out", "indeterminate"
+    "queued", "running", "waiting", "completed", "failed", "cancelled", "timed_out", "indeterminate"
 ]
 
 
@@ -62,3 +62,30 @@ class WorkflowRunRecord:
     status: RunStatus
     created_at: str
     deadline_at: str
+    failure_reason: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class PurgeCounts:
+    submissions_purged: int
+    outputs_purged: int
+
+
+ObservationType = Literal["admission", "run", "step", "attempt"]
+
+
+@dataclass(frozen=True, slots=True)
+class WorkflowObservation:
+    seq: int
+    at: str
+    type: ObservationType
+    workflow_id: str
+    submission_id: str
+    status: str
+    workflow_run_id: str | None = None
+    version: str | None = None
+    step_key: str | None = None
+    kind: str | None = None
+    agent_id: str | None = None
+    attempt_id: str | None = None
+    failure_reason: str | None = None

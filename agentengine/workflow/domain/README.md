@@ -13,9 +13,9 @@ class WorkflowDefinition {
     input_model
     output_model
     handler
-    run_timeout_ms
     retired
 }
+WorkflowDefinition --> "1" WorkflowQuota : quota
 class WorkflowContext {
     input
     workflow_id
@@ -30,11 +30,14 @@ class StepPort {
     workflow()
     now()
     sleep()
+    wait_for_event()
 }
 WorkflowDefinition ..> WorkflowContext : handler parameter
 WorkflowContext --> StepPort : step
 StepPort ..> AgentDefinition : agent()
 StepPort ..> WorkflowDefinition : workflow()
+StepPort ..> Received : wait_for_event()
+StepPort ..> TimedOut : wait_for_event()
 ```
 
 Source: [contracts.py](contracts.py). AgentDefinition belongs to the [agent domain](../../agent/domain/README.md). Workflows are imperative, with typed input and output and ad hoc sub-workflow definitions.

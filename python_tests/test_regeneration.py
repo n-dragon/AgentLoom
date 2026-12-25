@@ -74,18 +74,20 @@ def test_symlink_in_index_is_refused(tmp_path: Path) -> None:
         refresh(spec)
 
 
-def test_unmanaged_file_changes_do_not_stale_the_manifest(tmp_path: Path) -> None:
-    """docs/ecosysteme.md est réécrit par AgentEngineManager, qui merge seul : hors manifeste, jamais obsolète."""
+@pytest.mark.parametrize("name", ["ecosysteme", "concurrents"])
+def test_unmanaged_file_changes_do_not_stale_the_manifest(tmp_path: Path, name: str) -> None:
+    """docs/ecosysteme.md et docs/concurrents.md sont réécrits automatiquement : hors
+    manifeste, jamais obsolètes."""
     subprocess.run(["git", "init", "-q", str(tmp_path)], check=True)
     (tmp_path / "docs").mkdir()
-    eco = tmp_path / "docs" / "ecosysteme.md"
+    eco = tmp_path / "docs" / f"{name}.md"
     eco.write_text("# v1\n")
     (tmp_path / "a.py").write_text("x = 1\n")
     spec = tmp_path / "SPECIFICATION.md"
     spec.write_text(_spec([_item("dummy")]))
-    subprocess.run(["git", "-C", str(tmp_path), "add", "a.py", "docs/ecosysteme.md", "SPECIFICATION.md"], check=True)
+    subprocess.run(["git", "-C", str(tmp_path), "add", "a.py", f"docs/{name}.md", "SPECIFICATION.md"], check=True)
     assert refresh(spec) == 1  # a.py seulement
     eco.write_text("# v2\n")
-    subprocess.run(["git", "-C", str(tmp_path), "add", "docs/ecosysteme.md"], check=True)
+    subprocess.run(["git", "-C", str(tmp_path), "add", f"docs/{name}.md"], check=True)
     assert refresh(spec, check=True) == 1
-    assert "ecosysteme" not in spec.read_text()
+    assert name not in spec.read_text()

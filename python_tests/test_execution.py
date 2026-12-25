@@ -9,7 +9,7 @@ from uuid import uuid4
 
 import pytest
 
-from agentengine import AgentDefinition, ModelDefinition, SecretRef, StrictModel
+from agentengine import AgentDefinition, AgentQuota, ModelDefinition, SecretRef, StrictModel
 from agentengine.agent.infrastructure.backends import AttemptStatus, BackendResult, ExecutionInstance, StartAttempt
 from agentengine.agent.infrastructure.engines import CLIEngine, EngineConfig
 from agentengine.agent.application.execution import AgentExecutionError, IsolatedAgentRunner
@@ -71,7 +71,7 @@ def _fixture(backend: FakeBackend, *, resolver: Secrets | None = None) -> tuple[
     )
     agent = AgentDefinition[Input, Output](
         id="reviewer", engine="codex", input_model=Input,
-        output_model=Output, run_timeout_ms=1000, model="m",
+        output_model=Output, quota=AgentQuota(timeout_ms=1000), model="m",
         allowed_secrets=(SecretRef(id="CODEX_API_KEY"),),
     )
     return runner, agent
@@ -149,7 +149,7 @@ async def test_backend_json_date_is_validated_in_json_mode(recover: bool) -> Non
     runner, original = _fixture(backend, resolver=Secrets())
     agent = AgentDefinition[Input, DateOutput](
         id=original.id, engine=original.engine, input_model=Input,
-        output_model=DateOutput, run_timeout_ms=1000, model=original.model,
+        output_model=DateOutput, quota=AgentQuota(timeout_ms=1000), model=original.model,
         allowed_secrets=original.allowed_secrets,
     )
     result = await runner.invoke(
@@ -193,7 +193,7 @@ async def test_running_attempt_past_agent_timeout_is_stopped_then_fails() -> Non
     runner, agent = _fixture(backend, resolver=Secrets())
     agent = AgentDefinition[Input, Output](
         id=agent.id, engine=agent.engine, input_model=Input, output_model=Output,
-        run_timeout_ms=100, model="m", allowed_secrets=agent.allowed_secrets,
+        quota=AgentQuota(timeout_ms=100), model="m", allowed_secrets=agent.allowed_secrets,
     )
     attempt = str(uuid4())
     with pytest.raises(AgentExecutionError, match="agent_timeout"):
@@ -207,7 +207,79 @@ async def test_timeout_with_unconfirmed_stop_is_ambiguous() -> None:
     runner, agent = _fixture(backend, resolver=Secrets())
     agent = AgentDefinition[Input, Output](
         id=agent.id, engine=agent.engine, input_model=Input, output_model=Output,
-        run_timeout_ms=100, model="m", allowed_secrets=agent.allowed_secrets,
+        quota=AgentQuota(timeout_ms=100), model="m", allowed_secrets=agent.allowed_secrets,
     )
     with pytest.raises(AgentExecutionError, match="result_unavailable"):
         await runner.invoke(agent, Input(question="stuck"), run_id="r", attempt_id=str(uuid4()))
+
+
+class PoolSecrets:
+    async def resolve(self, ref: SecretRef, *, agent_id: str, run_id: str, attempt_id: str) -> str:
+        return f"value-of-{ref.id}"
+
+
+def _pool_runner(backend: FakeBackend, engine: CLIEngine, provider: str) -> IsolatedAgentRunner:
+    return IsolatedAgentRunner(
+        backend, {engine.id: engine},
+        {"m": ModelDefinition(id="m", provider=provider, options={"model": "gpt-5"})},
+        PoolSecrets(), poll_interval_s=0.01, result_recovery_s=0.05,
+    )
+
+
+def _pool_agent(engine: str, *secrets: str) -> AgentDefinition[Input, Output]:
+    return AgentDefinition[Input, Output](
+        id="reviewer", engine=engine, input_model=Input, output_model=Output,
+        quota=AgentQuota(timeout_ms=1000), model="m", allowed_secrets=tuple(SecretRef(id=s) for s in secrets),
+    )
+
+
+def _worker_secret_env(start: StartAttempt) -> list[str]:
+    import json
+    return cast(list[str], json.loads(start.argv[-1])["secret_env"])
+
+
+@pytest.mark.asyncio
+async def test_engine_secret_env_is_a_pool_only_allowed_secrets_are_injected() -> None:
+    """Inject worker secrets from agent allowed_secrets (engine secret_env as pool): one engine serves agents with different secrets; each gets only its own."""
+    backend = FakeBackend()
+    engine = CLIEngine(EngineConfig(
+        id="codex", provider="codex", expected_version="1.0",
+        secret_env=("CODEX_API_KEY", "CODEX_AUTH_JSON"),
+    ))
+    runner = _pool_runner(backend, engine, "codex")
+    for secret in ("CODEX_API_KEY", "CODEX_AUTH_JSON"):
+        await runner.invoke(_pool_agent("codex", secret), Input(question="q"),
+                            run_id="r", attempt_id=str(uuid4()))
+    first, second = backend.launches
+    assert first.environment == {"CODEX_API_KEY": "value-of-CODEX_API_KEY"}
+    assert second.environment == {"CODEX_AUTH_JSON": "value-of-CODEX_AUTH_JSON"}
+    assert _worker_secret_env(first) == ["CODEX_API_KEY"]
+    assert _worker_secret_env(second) == ["CODEX_AUTH_JSON"]
+
+
+@pytest.mark.asyncio
+async def test_allowed_secret_outside_engine_pool_fails_before_start() -> None:
+    backend = FakeBackend()
+    engine = CLIEngine(EngineConfig(
+        id="codex", provider="codex", expected_version="1.0", secret_env=("CODEX_API_KEY",),
+    ))
+    runner = _pool_runner(backend, engine, "codex")
+    with pytest.raises(AgentExecutionError, match="secret_resolve_failed"):
+        await runner.invoke(_pool_agent("codex", "CODEX_API_KEY", "GITHUB_TOKEN"), Input(question="q"),
+                            run_id="r", attempt_id=str(uuid4()))
+    assert backend.launches == []
+
+
+@pytest.mark.asyncio
+async def test_engine_required_secret_not_allowed_fails_before_start() -> None:
+    """Cursor needs CURSOR_API_KEY: an agent that does not allow it is refused before any start."""
+    backend = FakeBackend()
+    engine = CLIEngine(EngineConfig(
+        id="cursor", provider="cursor", expected_version="1.0", secret_env=("CURSOR_API_KEY", "GITHUB_TOKEN"),
+    ))
+    runner = _pool_runner(backend, engine, "cursor")
+    with pytest.raises(AgentExecutionError, match="definition_unavailable") as raised:
+        await runner.invoke(_pool_agent("cursor", "GITHUB_TOKEN"), Input(question="q"),
+                            run_id="r", attempt_id=str(uuid4()))
+    assert raised.value.detail == "engine_request_invalid"
+    assert backend.launches == []

@@ -6,6 +6,7 @@ never credentials, provider APIs, or any production cluster.
 from __future__ import annotations
 
 import asyncio
+from typing import cast
 import os
 import subprocess
 from pathlib import Path
@@ -13,6 +14,7 @@ from pathlib import Path
 import pytest
 
 from agentengine import (
+    AgentQuota, WorkflowQuota,
     DurableSteps,
     AgentDefinition, CLIEngine, EngineConfig, EngineRuntimeConfig, ModelDefinition,
     SecretRef, StrictModel, WorkflowAgentEngine, WorkflowContext, WorkflowDefinition,
@@ -21,7 +23,7 @@ from agentengine.agent.infrastructure.backends import KubernetesBackend
 from agentengine.agent.domain.environment import AgentEnvironment, EnvironmentFile, EnvironmentRef, PrepareCommand
 from agentengine.agent.infrastructure.host_catalog import HostCatalog
 from agentengine.agent.infrastructure.mounts import KubernetesBackendConfig
-from agentengine.workflow.infrastructure.persistence import SubmissionSnapshot
+from agentengine.workflow.infrastructure.persistence import SubmissionSnapshot, WorkflowLedger
 
 pytestmark = [
     pytest.mark.asyncio,
@@ -33,6 +35,9 @@ pytestmark = [
 
 NAMESPACE = "agentengine-tests"
 IMAGE = "agentengine-python-fixture:test"
+# Optional kubeconfig of a restricted account (examples/kubernetes/orchestrator-access.yaml):
+# the backend then runs with that Role only, while the test's own checks keep the kind admin.
+BACKEND_KUBECONFIG = os.environ.get("AGENT_ENGINE_PY_K8S_KUBECONFIG")
 
 
 @pytest.fixture(autouse=True)
@@ -84,7 +89,7 @@ def _engine(
     path: Path, *, environment: AgentEnvironment | None = None, input_root: Path | None = None,
 ) -> WorkflowAgentEngine:
     backend = KubernetesBackend(KubernetesBackendConfig(
-        namespace=NAMESPACE, image=IMAGE,
+        namespace=NAMESPACE, image=IMAGE, kubeconfig=BACKEND_KUBECONFIG,
         allowed_input_roots=(str(input_root),) if input_root is not None else (),
     ))
     engine = WorkflowAgentEngine(
@@ -101,7 +106,7 @@ def _engine(
     ))
     agent = AgentDefinition[Input, Review](
         id="reviewer", engine="codex", model="fixture-model",
-        input_model=Input, output_model=Review, run_timeout_ms=50_000,
+        input_model=Input, output_model=Review, quota=AgentQuota(timeout_ms=50_000),
         allowed_secrets=(SecretRef(id="CODEX_API_KEY"),),
         environment=EnvironmentRef(id="fixture") if environment is not None else None,
     )
@@ -112,7 +117,7 @@ def _engine(
         return Output(accepted=answer.approved)
 
     engine.register_workflow(WorkflowDefinition[Input, Output](
-        id="kube-fixture", version="1", run_timeout_ms=50_000,
+        id="kube-fixture", version="1", quota=WorkflowQuota(timeout_ms=50_000),
         input_model=Input, output_model=Output, handler=handler,
     ))
     return engine
@@ -168,7 +173,7 @@ async def test_real_kubernetes_pod_secret_result_and_cleanup(tmp_path: Path) -> 
         assert step[0].attempts == ("committed",)
         # Verify the Secret and Pod are really cleaned on Kubernetes.
         # Attempt ID is read from the Python SQLite journal only.
-        attempt = engine._require_ledger()._db.execute(
+        attempt = cast(WorkflowLedger, engine._require_ledger())._db.execute(
             "SELECT id FROM wf_imperative_attempts WHERE run_id=?", (rid,),
         ).fetchone()["id"]
         await _no_remote_objects(attempt)
@@ -185,7 +190,7 @@ async def test_real_kubernetes_cancel_terminates_running_pod(tmp_path: Path) -> 
         # Wait for the actual remote attempt registration (not merely admission).
         async with asyncio.timeout(20):
             while True:
-                row = engine._require_ledger()._db.execute(
+                row = cast(WorkflowLedger, engine._require_ledger())._db.execute(
                     "SELECT id FROM wf_imperative_attempts WHERE run_id=?", (rid,),
                 ).fetchone()
                 if row is not None:
@@ -213,7 +218,7 @@ async def test_real_kubernetes_reattaches_after_runner_restart(tmp_path: Path) -
         attempt_id: str
         async with asyncio.timeout(20):
             while True:
-                row = first._require_ledger()._db.execute(
+                row = cast(WorkflowLedger, first._require_ledger())._db.execute(
                     "SELECT id FROM wf_imperative_attempts WHERE run_id=?", (rid,),
                 ).fetchone()
                 if row is not None:
@@ -240,7 +245,7 @@ async def test_real_kubernetes_reattaches_after_runner_restart(tmp_path: Path) -
                     assert run.status == "completed"
                     break
                 await asyncio.sleep(0.1)
-        attempts = second._require_ledger()._db.execute(
+        attempts = cast(WorkflowLedger, second._require_ledger())._db.execute(
             "SELECT id,status FROM wf_imperative_attempts WHERE run_id=?", (rid,),
         ).fetchall()
         assert len(attempts) == 1
@@ -280,7 +285,7 @@ async def test_real_kubernetes_inputs_and_preparation_precede_the_engine(tmp_pat
     try:
         rid = await _run_id(engine, await engine.submit_workflow("kube-fixture", {"source": "workspace"}))
         assert await _finished(engine, rid) == "completed"
-        attempt = engine._require_ledger()._db.execute(
+        attempt = cast(WorkflowLedger, engine._require_ledger())._db.execute(
             "SELECT id FROM wf_imperative_attempts WHERE run_id=?", (rid,),
         ).fetchone()["id"]
         await _no_remote_objects(attempt)
@@ -298,7 +303,7 @@ async def test_real_kubernetes_failed_preparation_is_a_certain_failure(tmp_path:
     try:
         rid = await _run_id(engine, await engine.submit_workflow("kube-fixture", {"source": "workspace"}))
         assert await _finished(engine, rid) == "failed"
-        rows = engine._require_ledger()._db.execute(
+        rows = cast(WorkflowLedger, engine._require_ledger())._db.execute(
             "SELECT id,status,failure_reason FROM wf_imperative_attempts WHERE run_id=?", (rid,),
         ).fetchall()
         assert rows and all(row["status"] == "failed" for row in rows)
@@ -315,7 +320,8 @@ async def test_real_kubernetes_acp_agent_in_a_pod(tmp_path: Path) -> None:
 
     engine = WorkflowAgentEngine(
         EngineRuntimeConfig(storage_path=tmp_path / "acp.sqlite", poll_interval_s=0.05),
-        KubernetesBackend(KubernetesBackendConfig(namespace=NAMESPACE, image=IMAGE)), FixtureSecrets(),
+        KubernetesBackend(KubernetesBackendConfig(namespace=NAMESPACE, image=IMAGE, kubeconfig=BACKEND_KUBECONFIG)),
+        FixtureSecrets(),
     )
     engine.register_engine(AcpEngine(AcpEngineConfig(
         id="acp", executable="acp-agent", expected_version="fixture-1.0",
@@ -323,7 +329,7 @@ async def test_real_kubernetes_acp_agent_in_a_pod(tmp_path: Path) -> None:
     engine.register_model(ModelDefinition(id="acp-default", provider="acp", options={"model": "default"}))
     agent = AgentDefinition[Input, AcpReview](
         id="acp-reviewer", engine="acp", model="acp-default", input_model=Input, output_model=AcpReview,
-        run_timeout_ms=50_000, engine_options={"permissionPolicy": "allow"},
+        quota=AgentQuota(timeout_ms=50_000), engine_options={"permissionPolicy": "allow"},
     )
     engine.register_agent(agent)
 
@@ -332,14 +338,14 @@ async def test_real_kubernetes_acp_agent_in_a_pod(tmp_path: Path) -> None:
         return Output(accepted=answer.approved and answer.permission == "yes")
 
     engine.register_workflow(WorkflowDefinition[Input, Output](
-        id="kube-fixture", version="1", run_timeout_ms=50_000,
+        id="kube-fixture", version="1", quota=WorkflowQuota(timeout_ms=50_000),
         input_model=Input, output_model=Output, handler=handler,
     ))
     await engine.start()
     try:
         rid = await _run_id(engine, await engine.submit_workflow("kube-fixture", {"source": "tool"}))
         assert await _finished(engine, rid) == "completed"
-        attempt = engine._require_ledger()._db.execute(
+        attempt = cast(WorkflowLedger, engine._require_ledger())._db.execute(
             "SELECT id FROM wf_imperative_attempts WHERE run_id=?", (rid,),
         ).fetchone()["id"]
         session = await engine.get_attempt_session(rid, attempt)

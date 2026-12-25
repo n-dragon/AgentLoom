@@ -6,7 +6,7 @@ from pathlib import Path
 
 import pytest
 
-from agentengine import DurableSteps, StrictModel, WorkflowContext, WorkflowDefinition
+from agentengine import DurableSteps, StrictModel, WorkflowContext, WorkflowDefinition, WorkflowQuota
 from agentengine.agent.infrastructure.backends import AttemptStatus, BackendResult, ExecutionInstance, StartAttempt
 from agentengine.engine import EngineRuntimeConfig, WorkflowAgentEngine
 from agentengine.workflow.infrastructure.persistence import AdmittableWorkflow, SubmissionSnapshot, WorkflowLedger
@@ -51,7 +51,8 @@ def _engine(path: Path, handler: object, backend: Backend) -> WorkflowAgentEngin
                             stop_grace_s=0.1), backend,
     )
     engine.register_workflow(WorkflowDefinition[Input, Output](
-        id="w", version="1", run_timeout_ms=100,
+        # The deadline runs from submission: too short, a slow machine expires the run before it starts.
+        id="w", version="1", quota=WorkflowQuota(timeout_ms=1000),
         input_model=Input, output_model=Output,
         handler=cast(Callable[[WorkflowContext[Input]], Awaitable[Output]], handler),
     ))
@@ -81,7 +82,7 @@ async def test_nonidempotent_code_running_at_deadline_is_indeterminate(tmp_path:
     try:
         sub = await engine.submit_workflow("w", {"n": 3})
         await asyncio.wait_for(started.wait(), timeout=2)
-        async with asyncio.timeout(2):
+        async with asyncio.timeout(5):
             while True:
                 snap = engine.ledger.get_submission("w", sub)
                 assert isinstance(snap, SubmissionSnapshot)

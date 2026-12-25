@@ -42,10 +42,10 @@ def _ann(value: Any) -> str:
         return value.__qualname__
     text = inspect.formatannotation(value).replace("typing.", "")
     # Module paths are not part of the API: keep the names recorded before the agent/workflow
-    # split and the layers of D-25 (domain, application, infrastructure, kernel).
+    # split and the layers (domain, application, infrastructure, kernel).
     text = re.sub(r"agentengine\.kernel\.models\.", "", text)
-    text = re.sub(r"agentengine\.(?:agent|workflow)\.(?:(?:domain|application|infrastructure)\.)?contracts\.", "", text)
-    return re.sub(r"agentengine\.(?:agent|workflow)\.(?:(?:domain|application|infrastructure)\.)?", "agentengine.", text)
+    text = re.sub(r"agentengine\.(?:agent|workflow|improvement)\.(?:(?:domain|application|infrastructure)\.)?contracts\.", "", text)
+    return re.sub(r"agentengine\.(?:agent|workflow|improvement)\.(?:(?:domain|application|infrastructure)\.)?", "agentengine.", text)
 
 
 def _default(value: Any) -> str:

@@ -78,7 +78,9 @@ jobs:
       - name: Install Python package
         run: python -m pip install -e '.[dev]'
       - name: Build deterministic Python agent image
-        run: podman --remote=false build -f tests/fixtures/python-agent.Containerfile -t localhost/agentengine-python-fixture:test .
+        run: |
+          podman --remote=false build -f worker.Containerfile -t localhost/agentengine-worker:test .
+          podman --remote=false build -f tests/fixtures/python-agent.Containerfile -t localhost/agentengine-python-fixture:test .
       - name: Verify isolated Python Codex protocol end-to-end
         env:
           AGENT_ENGINE_PY_PODMAN: '1'
@@ -100,14 +102,38 @@ jobs:
         run: python -m pip install -e '.[dev]'
       - name: Build local fixture and load into kind
         run: |
-          docker build -f tests/fixtures/python-agent.Containerfile -t agentengine-python-fixture:test .
+          docker build -f worker.Containerfile -t agentengine-worker:test .
+          docker build -f tests/fixtures/python-agent.Containerfile --build-arg WORKER_IMAGE=agentengine-worker:test -t agentengine-python-fixture:test .
           kind load docker-image agentengine-python-fixture:test --name agentengine-test
           kind_config="$(mktemp)"
           trap 'rm -f -- "$kind_config"' EXIT
           kind get kubeconfig --name agentengine-test > "$kind_config"
           test -s "$kind_config"
           kubectl --kubeconfig "$kind_config" create namespace agentengine-tests
-      - name: Real Kubernetes Python integration (Pod/Secret/recovery/cancellation)
+      - name: Restricted orchestrator account from the published example
+        run: |
+          set -euo pipefail
+          admin="$(mktemp)"
+          trap 'rm -f -- "$admin"' EXIT
+          kind get kubeconfig --name agentengine-test > "$admin"
+          sed 's/namespace: agents$/namespace: agentengine-tests/' examples/kubernetes/orchestrator-access.yaml \
+            | kubectl --kubeconfig "$admin" apply --filename -
+          token="$(kubectl --kubeconfig "$admin" --namespace agentengine-tests create token agentengine-orchestrator --duration=1h)"
+          server="$(kubectl --kubeconfig "$admin" config view --minify --output 'jsonpath={.clusters[0].cluster.server}')"
+          kubectl --kubeconfig "$admin" config view --minify --raw \
+            --output 'jsonpath={.clusters[0].cluster.certificate-authority-data}' | base64 --decode > "$RUNNER_TEMP/kind-ca.crt"
+          restricted="$RUNNER_TEMP/orchestrator.kubeconfig"
+          kubectl --kubeconfig "$restricted" config set-cluster kind --server="$server" \
+            --certificate-authority="$RUNNER_TEMP/kind-ca.crt" --embed-certs=true
+          kubectl --kubeconfig "$restricted" config set-credentials orchestrator --token="$token"
+          kubectl --kubeconfig "$restricted" config set-context orchestrator --cluster=kind --user=orchestrator
+          kubectl --kubeconfig "$restricted" config use-context orchestrator
+          chmod 0600 "$restricted"
+          # The account can work in its namespace and nowhere else.
+          test "$(kubectl --kubeconfig "$restricted" auth can-i create pods --namespace agentengine-tests)" = yes
+          test "$(kubectl --kubeconfig "$restricted" auth can-i get secrets --namespace default || true)" = no
+          echo "AGENT_ENGINE_PY_K8S_KUBECONFIG=$restricted" >> "$GITHUB_ENV"
+      - name: Real Kubernetes Python integration (Pod/Secret/recovery/cancellation), backend under the restricted account
         env:
           AGENT_ENGINE_PY_K8S: '1'
         run: python -m pytest -q python_tests/test_real_kubernetes.py

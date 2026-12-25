@@ -6,6 +6,7 @@ param AcpEngine.command(context) [pos0|kw]: EngineContext required
 property AcpEngine.mcp_transports: frozenset[str]
 property AcpEngine.secret_env: tuple[str, ...]
 property AcpEngine.skills_dir: str | None
+property AcpEngine.supports_steer: bool
 class AcpEngineConfig(object)
 field AcpEngineConfig.args: tuple[str, ...] = ()
 field AcpEngineConfig.executable: str required
@@ -15,6 +16,7 @@ field AcpEngineConfig.instructions: str | None = None
 field AcpEngineConfig.secret_env: tuple[str, ...] = ()
 field AcpEngineConfig.session_config: Mapping[str, str] = <dict>()
 field AcpEngineConfig.skills_dir: str | None = None
+field AcpEngineConfig.steer: bool = False
 class AdmissionCandidate(object)
 field AdmissionCandidate.attempts: int required
 field AdmissionCandidate.next_retry_at: str | None = None
@@ -31,6 +33,9 @@ field AdmissionSnapshot.workflow_run_id: str | None = None
 class AdmittableWorkflow(object)
 field AdmittableWorkflow.id: str required
 field AdmittableWorkflow.run_timeout_ms: int required
+class AdoptionGate(StrictModel)
+field AdoptionGate.max_p_value: float = 0.05
+field AdoptionGate.min_test_groups: int required
 class AgentDefinition(Generic[~InputT, ~OutputT])
 field AgentDefinition.allowed_secrets: tuple[SecretRef, ...] = ()
 field AgentDefinition.engine: str required
@@ -42,8 +47,7 @@ field AgentDefinition.mcp_servers: tuple[McpServerRef, ...] = ()
 field AgentDefinition.model: str | None = None
 field AgentDefinition.output_model: type[OutputT] required
 field AgentDefinition.prompt: str | None = None
-field AgentDefinition.retry: RetryPolicy | None = None
-field AgentDefinition.run_timeout_ms: int required
+field AgentDefinition.quota: AgentQuota required
 field AgentDefinition.skills: tuple[SkillRef, ...] = ()
 class AgentEnvironment(StrictModel)
 field AgentEnvironment.files: tuple[agentengine.environment.EnvironmentFile, ...] = ()
@@ -54,6 +58,9 @@ field AgentEnvironment.resources: agentengine.environment.AgentResources | None 
 field AgentEnvironment.workspace_size: str = '2Gi'
 method AgentEnvironment.check_environment -> Self
 property AgentEnvironment.gate_deadline_s: int
+class AgentQuota(StrictModel)
+field AgentQuota.max_attempts: int = 1
+field AgentQuota.timeout_ms: int required
 class AgentRequest(StrictModel)
 field AgentRequest.agent_id: str required
 field AgentRequest.attempt_id: str required
@@ -77,19 +84,43 @@ field AttemptObservations.engine_duration_ms: int | None = None
 field AttemptObservations.engine_model: str | None = None
 field AttemptObservations.session_started_at_ms: int | None = None
 field AttemptObservations.status: Literal['complete', 'truncated', 'invalid', 'unavailable'] required
+field AttemptObservations.steers_applied: int | None = None
 field AttemptObservations.tool_calls: tuple[agentengine.observations.ToolCallObservation, ...] = ()
 field AttemptObservations.tool_time_ms: int = 0
 field AttemptObservations.transcript: tuple[agentengine.observations.TranscriptEntry, ...] = ()
+field AttemptObservations.usage: agentengine.observations.AttemptUsage | None = None
 method AttemptObservations.safe -> AttemptObservations
+class AttemptRecord(object)
+field AttemptRecord.cleaned_at: str | None = None
+field AttemptRecord.ended_at: str | None = None
+field AttemptRecord.environment_json: str | None = None
+field AttemptRecord.failure_reason: str | None = None
+field AttemptRecord.id: str required
+field AttemptRecord.model_fallback: bool | None = None
+field AttemptRecord.model_id: str | None = None
+field AttemptRecord.observations_json: str | None = None
+field AttemptRecord.status: str required
+field AttemptRecord.step_key: str required
+field AttemptRecord.technical_exit_code: int | None = None
 class AttemptSessionSnapshot(object)
 field AttemptSessionSnapshot.attempt_id: str required
 field AttemptSessionSnapshot.current_tool: ToolCallObservation | None = None
 field AttemptSessionSnapshot.live: bool required
 field AttemptSessionSnapshot.observations: AttemptObservations required
+field AttemptSessionSnapshot.prior_attempt_outcomes: PriorAttemptOutcomes | None = None
 field AttemptSessionSnapshot.read_at: str required
 field AttemptSessionSnapshot.status: str required
 field AttemptSessionSnapshot.step_key: str required
 field AttemptSessionSnapshot.workflow_run_id: str required
+class AttemptUsage(StrictModel)
+field AttemptUsage.cost_usd: float | None = None
+field AttemptUsage.input_tokens: int | None = None
+field AttemptUsage.output_tokens: int | None = None
+class BenchCase(StrictModel, Generic[~CaseT])
+field BenchCase.content: ~CaseT required
+field BenchCase.group: str | None = None
+field BenchCase.id: str required
+field BenchCase.origin: Literal['defined', 'historical'] required
 class CLIEngine(object)
 method CLIEngine.command -> tuple[str, ...]
 param CLIEngine.command(context) [pos0|kw]: EngineContext required
@@ -97,6 +128,13 @@ property CLIEngine.mcp_transports: frozenset[str]
 property CLIEngine.provider: str
 property CLIEngine.secret_env: tuple[str, ...]
 property CLIEngine.skills_dir: str | None
+property CLIEngine.supports_steer: bool
+property CLIEngine.usage_measures: frozenset[str]
+class CaseResult(StrictModel)
+field CaseResult.after: float required
+field CaseResult.before: float required
+field CaseResult.case_id: str required
+field CaseResult.origin: Literal['defined', 'historical'] required
 class ContractViolation(ValueError)
 class CutoverError(RuntimeError)
 class CutoverReport(object)
@@ -130,6 +168,11 @@ method DurableSteps.sleep -> None
 param DurableSteps.sleep(key) [pos0|kw]: str required
 param DurableSteps.sleep(ms) [pos1|kw]: int required
 method DurableSteps.snapshots -> tuple[StepSnapshot, ...]
+method DurableSteps.wait_for_event -> Received[EventT] | TimedOut
+param DurableSteps.wait_for_event(key) [pos0|kw]: str required
+param DurableSteps.wait_for_event(event_model) [kw]: type[EventT] required
+param DurableSteps.wait_for_event(timeout_ms) [kw]: int required
+param DurableSteps.wait_for_event(request) [kw]: BaseModel | None = None
 method DurableSteps.workflow -> OutputT
 param DurableSteps.workflow(key) [pos0|kw]: str required
 param DurableSteps.workflow(definition) [pos1|kw]: WorkflowDefinition[InputT, OutputT] required
@@ -143,6 +186,7 @@ field EngineConfig.id: str required
 field EngineConfig.instructions: str | None = None
 field EngineConfig.provider: Literal['cursor', 'opencode', 'claude-code', 'codex'] required
 field EngineConfig.secret_env: tuple[str, ...] = ()
+field EngineConfig.steer: bool = False
 field EngineConfig.transcript: bool = False
 class EngineContext(object)
 field EngineContext.agent_prompt: str | None = None
@@ -152,14 +196,18 @@ field EngineContext.mcp_servers: Mapping[str, ResolvedMcpServer] = <dict>()
 field EngineContext.model: ModelDefinition required
 field EngineContext.options: Mapping[str, object] = <dict>()
 field EngineContext.output_json_schema: dict[str, object] required
+field EngineContext.prior_attempt_outcomes: PriorAttemptOutcomes | None = None
 field EngineContext.run_id: str required
+field EngineContext.secret_env: tuple[str, ...] | None = None
 field EngineContext.validation_errors: tuple[str, ...] = ()
 class EngineRuntimeConfig(object)
 field EngineRuntimeConfig.max_active_attempts: int = 4
+field EngineRuntimeConfig.max_prior_tool_calls: int = 100
 field EngineRuntimeConfig.poll_interval_s: float = 0.5
 field EngineRuntimeConfig.retention_ms: int = 2592000000
 field EngineRuntimeConfig.stop_grace_s: float = 10.0
-field EngineRuntimeConfig.storage_path: Path required
+field EngineRuntimeConfig.storage_path: Path | None = None
+field EngineRuntimeConfig.store: WorkflowStore | None = None
 class EnvironmentFile(StrictModel)
 field EnvironmentFile.destination: str required
 field EnvironmentFile.source: str required
@@ -173,6 +221,26 @@ param EnvironmentResolver.resolve(ref) [pos0|kw]: EnvironmentRef required
 param EnvironmentResolver.resolve(agent_id) [kw]: str required
 param EnvironmentResolver.resolve(run_id) [kw]: str required
 param EnvironmentResolver.resolve(attempt_id) [kw]: str required
+class EventWait(object)
+field EventWait.deadline_ms: int required
+field EventWait.resolved: bool = False
+field EventWait.wait_id: str required
+class EventWaits(object)
+method EventWaits.pending -> tuple[PendingEventWait, ...]
+method EventWaits.prune -> None
+method EventWaits.register -> None
+param EventWaits.register(pending) [pos0|kw]: PendingEventWait required
+param EventWaits.register(model) [pos1|kw]: type[BaseModel] required
+param EventWaits.register(wake) [pos2|kw]: asyncio.Event required
+method EventWaits.signal -> SignalStatus
+param EventWaits.signal(run_id) [pos0|kw]: str required
+param EventWaits.signal(step_key) [pos1|kw]: str required
+param EventWaits.signal(wait_id) [kw]: str required
+param EventWaits.signal(actor) [kw]: str required
+param EventWaits.signal(payload) [kw]: object required
+class Evidence(StrictModel, Generic[~CaseT])
+field Evidence.case: BenchCase required
+field Evidence.score: Score required
 class HostCatalog(object)
 field HostCatalog.environments: Mapping[str, AgentEnvironment] = <dict>()
 field HostCatalog.mcp_servers: Mapping[str, ResolvedMcpServer] = <dict>()
@@ -182,13 +250,35 @@ param HostCatalog.resolve(ref) [pos0|kw]: EnvironmentRef | SkillRef | McpServerR
 param HostCatalog.resolve(agent_id) [kw]: str required
 param HostCatalog.resolve(run_id) [kw]: str required
 param HostCatalog.resolve(attempt_id) [kw]: str required
+class Improvement(Generic[~CandidateT, ~CaseT])
+field Improvement.candidate_model: type[CandidateT] required
+field Improvement.case_model: type[CaseT] required
+field Improvement.evaluate: WorkflowDefinition[Trial[CandidateT, CaseT], Score] required
+field Improvement.gate: AdoptionGate required
+field Improvement.id: str required
+field Improvement.propose: WorkflowDefinition[ProposalInput[CandidateT, CaseT], CandidateT] required
+field Improvement.quota: WorkflowQuota required
+field Improvement.version: str required
+class ImprovementInput(StrictModel, Generic[~CandidateT, ~CaseT])
+field ImprovementInput.cases: tuple[BenchCase, ...] required
+field ImprovementInput.current: ~CandidateT required
+class ImprovementReport(StrictModel, Generic[~CandidateT])
+field ImprovementReport.candidate: Optional[~CandidateT] = None
+field ImprovementReport.p_value: float | None = None
+field ImprovementReport.results: tuple[CaseResult, ...] = ()
+field ImprovementReport.test_groups: int required
+field ImprovementReport.verdict: Literal['not_measurable', 'unchanged', 'rejected', 'improved'] required
 class IsolatedAgentRunner(object)
 method IsolatedAgentRunner.accepts_mcp_servers -> bool
 param IsolatedAgentRunner.accepts_mcp_servers(engine_id) [pos0|kw]: str required
+method IsolatedAgentRunner.accepts_steer -> bool
+param IsolatedAgentRunner.accepts_steer(engine_id) [pos0|kw]: str required
 method IsolatedAgentRunner.await_start_settled -> None
 param IsolatedAgentRunner.await_start_settled(attempt_id) [pos0|kw]: str required
 method IsolatedAgentRunner.cleanup -> None
 param IsolatedAgentRunner.cleanup(attempt_id) [pos0|kw]: str required
+method IsolatedAgentRunner.forget -> None
+param IsolatedAgentRunner.forget(attempt_id) [pos0|kw]: str required
 method IsolatedAgentRunner.invoke -> OutputT
 param IsolatedAgentRunner.invoke(definition) [pos0|kw]: AgentDefinition[InputT, OutputT] required
 param IsolatedAgentRunner.invoke(payload) [pos1|kw]: object required
@@ -197,6 +287,7 @@ param IsolatedAgentRunner.invoke(attempt_id) [kw]: str required
 param IsolatedAgentRunner.invoke(recover) [kw]: bool = False
 param IsolatedAgentRunner.invoke(validation_errors) [kw]: tuple[str, ...] = ()
 param IsolatedAgentRunner.invoke(environment) [kw]: AgentEnvironment | None = None
+param IsolatedAgentRunner.invoke(prior_attempt_outcomes) [kw]: PriorAttemptOutcomes | None = None
 method IsolatedAgentRunner.observations -> AttemptObservations
 param IsolatedAgentRunner.observations(attempt_id) [pos0|kw]: str required
 method IsolatedAgentRunner.resolve_environment -> AgentEnvironment | None
@@ -205,8 +296,14 @@ param IsolatedAgentRunner.resolve_environment(run_id) [kw]: str required
 param IsolatedAgentRunner.resolve_environment(attempt_id) [kw]: str required
 method IsolatedAgentRunner.skills_dir -> str | None
 param IsolatedAgentRunner.skills_dir(engine_id) [pos0|kw]: str required
+method IsolatedAgentRunner.steer -> None
+param IsolatedAgentRunner.steer(attempt_id) [pos0|kw]: str required
+param IsolatedAgentRunner.steer(message) [pos1|kw]: str required
 method IsolatedAgentRunner.stop -> None
 param IsolatedAgentRunner.stop(attempt_id) [pos0|kw]: str required
+method IsolatedAgentRunner.usage_measures -> frozenset[str]
+param IsolatedAgentRunner.usage_measures(engine_id) [pos0|kw]: str required
+class JournalRefused(Exception)
 class KubernetesBackend(object)
 method KubernetesBackend.cleanup -> None
 param KubernetesBackend.cleanup(attempt_id) [pos0|kw]: str required
@@ -218,6 +315,9 @@ method KubernetesBackend.get_status -> AttemptStatus
 param KubernetesBackend.get_status(attempt_id) [pos0|kw]: str required
 method KubernetesBackend.start -> ExecutionInstance
 param KubernetesBackend.start(request) [pos0|kw]: StartAttempt required
+method KubernetesBackend.steer -> None
+param KubernetesBackend.steer(attempt_id) [pos0|kw]: str required
+param KubernetesBackend.steer(message) [pos1|kw]: str required
 method KubernetesBackend.stop -> None
 param KubernetesBackend.stop(attempt_id) [pos0|kw]: str required
 param KubernetesBackend.stop(mode) [pos1|kw]: Literal['graceful', 'force'] required
@@ -240,6 +340,12 @@ class ModelDefinition(StrictModel)
 field ModelDefinition.id: str required
 field ModelDefinition.options: dict[str, object] | None = None
 field ModelDefinition.provider: str required
+class PendingEventWait(object)
+field PendingEventWait.deadline_ms: int required
+field PendingEventWait.request: object = None
+field PendingEventWait.run_id: str required
+field PendingEventWait.step_key: str required
+field PendingEventWait.wait_id: str required
 class PodmanBackend(object)
 method PodmanBackend.cleanup -> None
 param PodmanBackend.cleanup(attempt_id) [pos0|kw]: str required
@@ -251,6 +357,9 @@ method PodmanBackend.get_status -> AttemptStatus
 param PodmanBackend.get_status(attempt_id) [pos0|kw]: str required
 method PodmanBackend.start -> ExecutionInstance
 param PodmanBackend.start(request) [pos0|kw]: StartAttempt required
+method PodmanBackend.steer -> None
+param PodmanBackend.steer(attempt_id) [pos0|kw]: str required
+param PodmanBackend.steer(message) [pos1|kw]: str required
 method PodmanBackend.stop -> None
 param PodmanBackend.stop(attempt_id) [pos0|kw]: str required
 param PodmanBackend.stop(mode) [pos1|kw]: Literal['graceful', 'force'] required
@@ -259,9 +368,33 @@ field PrepareCommand.argv: tuple[str, ...] required
 field PrepareCommand.timeout_s: int = 300
 method PrepareCommand.check_argv -> tuple[str, ...]
 param PrepareCommand.check_argv(value) [pos0|kw]: tuple[str, ...] required
+class PriorAttemptOutcomes(StrictModel)
+field PriorAttemptOutcomes.attempt_id: str required
+field PriorAttemptOutcomes.observations: Literal['complete', 'truncated', 'invalid', 'unavailable'] required
+field PriorAttemptOutcomes.tool_calls: tuple[agentengine.observations.PriorToolCall, ...] = ()
+method PriorAttemptOutcomes.from_observations -> PriorAttemptOutcomes
+param PriorAttemptOutcomes.from_observations(attempt_id) [pos0|kw]: str required
+param PriorAttemptOutcomes.from_observations(observations) [pos1|kw]: AttemptObservations required
+param PriorAttemptOutcomes.from_observations(max_calls) [kw]: int = 100
+param PriorAttemptOutcomes.from_observations(max_bytes) [kw]: int = 32768
+method PriorAttemptOutcomes.size -> int
+method PriorAttemptOutcomes.within -> PriorAttemptOutcomes
+param PriorAttemptOutcomes.within(max_bytes) [pos0|kw]: int required
+class PriorToolCall(StrictModel)
+field PriorToolCall.args_digest: str | None = None
+field PriorToolCall.call_id: str | None = None
+field PriorToolCall.outcome: Optional[Literal['succeeded', 'failed', 'unknown']] = None
+field PriorToolCall.result_excerpt: str | None = None
+field PriorToolCall.status: Literal['done', 'in_doubt'] required
+field PriorToolCall.tool: str required
+class ProposalInput(StrictModel, Generic[~CandidateT, ~CaseT])
+field ProposalInput.current: ~CandidateT required
+field ProposalInput.evidence: tuple[Evidence, ...] required
 class PurgeCounts(object)
 field PurgeCounts.outputs_purged: int required
 field PurgeCounts.submissions_purged: int required
+class Received(Generic[~EventT])
+field Received.value: EventT required
 class ResolvedMcpServer(StrictModel)
 field ResolvedMcpServer.args: tuple[str, ...] = ()
 field ResolvedMcpServer.command: str required
@@ -273,10 +406,97 @@ param ResolvedMcpServer.check_text(value) [pos0|kw]: str | tuple[str, ...] requi
 class ResolvedSkill(StrictModel)
 field ResolvedSkill.id: str required
 field ResolvedSkill.source: str required
-class RetryPolicy(StrictModel)
-field RetryPolicy.initial_backoff_ms: int = 1000
-field RetryPolicy.max_attempts: int required
-field RetryPolicy.max_backoff_ms: int = 60000
+protocol RunJournal(Protocol)
+method RunJournal.attempt -> AttemptRecord | None
+param RunJournal.attempt(attempt_id) [pos0|kw]: str required
+method RunJournal.attempt_count -> int
+param RunJournal.attempt_count(key) [pos0|kw]: str required
+method RunJournal.attempts -> tuple[AttemptRecord, ...]
+param RunJournal.attempts(key) [pos0|kw]: str required
+method RunJournal.begin_event_wait -> EventWait
+param RunJournal.begin_event_wait(key) [pos0|kw]: str required
+param RunJournal.begin_event_wait(seq) [kw]: int required
+param RunJournal.begin_event_wait(digest) [kw]: str required
+param RunJournal.begin_event_wait(timeout_ms) [kw]: int required
+method RunJournal.cancel -> Literal['cancelled', 'already_terminal', 'not_found']
+method RunJournal.commit_step -> None
+param RunJournal.commit_step(key) [pos0|kw]: str required
+param RunJournal.commit_step(encoded) [pos1|kw]: str required
+param RunJournal.commit_step(attempt_id) [kw]: str | None required
+method RunJournal.discard_attempt -> None
+param RunJournal.discard_attempt(attempt_id) [pos0|kw]: str required
+method RunJournal.event_wait -> EventWait | None
+param RunJournal.event_wait(key) [pos0|kw]: str required
+method RunJournal.expire -> None
+method RunJournal.fail -> None
+param RunJournal.fail(reason) [pos0|kw]: str required
+method RunJournal.fail_agent_attempt -> None
+param RunJournal.fail_agent_attempt(key) [pos0|kw]: str required
+param RunJournal.fail_agent_attempt(attempt_id) [pos1|kw]: str required
+param RunJournal.fail_agent_attempt(attempt_reason) [kw]: str required
+param RunJournal.fail_agent_attempt(technical_exit_code) [kw]: int | None required
+param RunJournal.fail_agent_attempt(step_reason) [kw]: str | None required
+method RunJournal.fail_code_attempt -> None
+param RunJournal.fail_code_attempt(key) [pos0|kw]: str required
+param RunJournal.fail_code_attempt(attempt_id) [pos1|kw]: str required
+param RunJournal.fail_code_attempt(max_attempts) [kw]: int required
+method RunJournal.fail_step -> None
+param RunJournal.fail_step(key) [pos0|kw]: str required
+param RunJournal.fail_step(reason) [pos1|kw]: str required
+param RunJournal.fail_step(attempt_id) [pos2|kw]: str | None required
+method RunJournal.finish -> None
+param RunJournal.finish(status) [pos0|kw]: str required
+param RunJournal.finish(result_json) [pos1|kw]: str | None required
+param RunJournal.finish(reason) [pos2|kw]: str | None required
+method RunJournal.has_model_plan -> bool
+method RunJournal.insert_step -> None
+param RunJournal.insert_step(key) [pos0|kw]: str required
+param RunJournal.insert_step(seq) [pos1|kw]: int required
+param RunJournal.insert_step(kind) [pos2|kw]: StepKind required
+param RunJournal.insert_step(digest) [pos3|kw]: str required
+param RunJournal.insert_step(status) [kw]: str required
+param RunJournal.insert_step(idempotent) [kw]: bool required
+param RunJournal.insert_step(max_attempts) [kw]: int required
+param RunJournal.insert_step(output_json) [kw]: str | None = None
+param RunJournal.insert_step(wake_at_ms) [kw]: int | None = None
+param RunJournal.insert_step(agent_id) [kw]: str | None = None
+method RunJournal.mark_cleaned -> None
+param RunJournal.mark_cleaned(attempt_id) [pos0|kw]: str required
+param RunJournal.mark_cleaned(outcome) [kw]: Literal['committed', 'failed'] required
+method RunJournal.mark_indeterminate -> None
+param RunJournal.mark_indeterminate(key) [pos0|kw]: str required
+param RunJournal.mark_indeterminate(attempt_id) [pos1|kw]: str required
+method RunJournal.pinned_version -> tuple[str, str | None] | None
+method RunJournal.record_environment -> None
+param RunJournal.record_environment(attempt_id) [pos0|kw]: str required
+param RunJournal.record_environment(encoded) [pos1|kw]: str required
+method RunJournal.record_observations -> None
+param RunJournal.record_observations(attempt_id) [pos0|kw]: str required
+param RunJournal.record_observations(encoded) [pos1|kw]: str required
+param RunJournal.record_observations(outcome) [kw]: Literal['committed', 'failed'] required
+method RunJournal.resume_running -> None
+param RunJournal.resume_running(key) [pos0|kw]: str required
+param RunJournal.resume_running(idempotent) [kw]: bool required
+param RunJournal.resume_running(budget) [kw]: int required
+method RunJournal.settle_event_wait -> WaitResolution
+param RunJournal.settle_event_wait(key) [pos0|kw]: str required
+param RunJournal.settle_event_wait(wait_id) [pos1|kw]: str required
+param RunJournal.settle_event_wait(signal) [pos2|kw]: ValidatedSignal | None = None
+method RunJournal.start -> None
+param RunJournal.start(version) [pos0|kw]: str required
+method RunJournal.start_attempt -> str
+param RunJournal.start_attempt(key) [pos0|kw]: str required
+param RunJournal.start_attempt(model_id) [kw]: str | None = None
+param RunJournal.start_attempt(model_fallback) [kw]: bool = False
+method RunJournal.step -> StepRecord | None
+param RunJournal.step(key) [pos0|kw]: str required
+method RunJournal.step_keys -> tuple[str, ...]
+method RunJournal.steps -> tuple[StepRecord, ...]
+method RunJournal.suspend -> None
+method RunJournal.usage -> tuple[AttemptUsage, ...]
+class Score(StrictModel)
+field Score.feedback: str = ''
+field Score.value: float required
 class SecretRef(StrictModel)
 field SecretRef.id: str required
 protocol SecretResolver(Protocol)
@@ -285,6 +505,7 @@ param SecretResolver.resolve(ref) [pos0|kw]: SecretRef required
 param SecretResolver.resolve(agent_id) [kw]: str required
 param SecretResolver.resolve(run_id) [kw]: str required
 param SecretResolver.resolve(attempt_id) [kw]: str required
+alias SignalStatus = Literal['accepted', 'duplicate', 'conflict', 'not_waiting', 'stale', 'unavailable', 'expired', 'terminal', 'invalid_payload']
 class SkillRef(StrictModel)
 field SkillRef.id: str required
 protocol SkillResolver(Protocol)
@@ -300,6 +521,36 @@ field StartAttempt.argv: tuple[str, ...] required
 field StartAttempt.attempt_id: str required
 field StartAttempt.environment: Mapping[str, str] = <dict>()
 field StartAttempt.run_id: str required
+protocol SteerCapable(Protocol)
+property SteerCapable.supports_steer: bool
+class SteerRecord(object)
+field SteerRecord.attempt_id: str required
+field SteerRecord.message: str | None = None
+field SteerRecord.reason: str | None = None
+field SteerRecord.requested_at: str required
+field SteerRecord.seq: int required
+field SteerRecord.settled_at: str | None = None
+field SteerRecord.status: SteerStatus required
+field SteerRecord.step_key: str required
+class SteerRefused(Exception)
+protocol SteerableBackend(Protocol)
+method SteerableBackend.steer -> None
+param SteerableBackend.steer(attempt_id) [pos0|kw]: str required
+param SteerableBackend.steer(message) [pos1|kw]: str required
+protocol SteeringJournal(Protocol)
+method SteeringJournal.confirm_steers -> None
+param SteeringJournal.confirm_steers(attempt_id) [pos0|kw]: str required
+param SteeringJournal.confirm_steers(applied) [pos1|kw]: int required
+method SteeringJournal.request_steer -> int | None
+param SteeringJournal.request_steer(step_key) [pos0|kw]: str required
+param SteeringJournal.request_steer(attempt_id) [pos1|kw]: str required
+param SteeringJournal.request_steer(message) [pos2|kw]: str required
+method SteeringJournal.settle_steer -> None
+param SteeringJournal.settle_steer(seq) [pos0|kw]: int required
+param SteeringJournal.settle_steer(status) [pos1|kw]: Literal['delivered', 'refused', 'unknown'] required
+param SteeringJournal.settle_steer(reason) [pos2|kw]: str | None = None
+method SteeringJournal.steers -> tuple[SteerRecord, ...]
+param SteeringJournal.steers(attempt_id) [pos0|kw]: str required
 class StepError(RuntimeError)
 protocol StepPort(Protocol)
 method StepPort.agent -> AgentOutputT
@@ -320,11 +571,29 @@ param StepPort.now(key) [pos0|kw]: str required
 method StepPort.sleep -> None
 param StepPort.sleep(key) [pos0|kw]: str required
 param StepPort.sleep(ms) [pos1|kw]: int required
+method StepPort.wait_for_event -> Received[EventT] | TimedOut
+param StepPort.wait_for_event(key) [pos0|kw]: str required
+param StepPort.wait_for_event(event_model) [kw]: type[EventT] required
+param StepPort.wait_for_event(timeout_ms) [kw]: int required
+param StepPort.wait_for_event(request) [kw]: BaseModel | None = None
 method StepPort.workflow -> AgentOutputT
 param StepPort.workflow(key) [pos0|kw]: str required
 param StepPort.workflow(definition) [pos1|kw]: WorkflowDefinition[AgentInputT, AgentOutputT] required
 param StepPort.workflow(payload) [pos2|kw]: AgentInputT required
 param StepPort.workflow(digest) [kw]: str | None = None
+class StepRecord(object)
+field StepRecord.agent_id: str | None = None
+field StepRecord.failure_reason: str | None = None
+field StepRecord.idempotent: bool required
+field StepRecord.input_digest: str required
+field StepRecord.key: str required
+field StepRecord.kind: str required
+field StepRecord.max_attempts: int required
+field StepRecord.model_plan: str | None = None
+field StepRecord.output_json: str | None = None
+field StepRecord.seq: int required
+field StepRecord.status: str required
+field StepRecord.wake_at_ms: int | None = None
 class StepSnapshot(object)
 field StepSnapshot.attempt_diagnostics: tuple[AttemptDiagnostic, ...] = ()
 field StepSnapshot.attempts: tuple[str, ...] required
@@ -345,8 +614,12 @@ field SubmissionSnapshot.input: object = None
 field SubmissionSnapshot.input_state: Literal['available', 'purged'] required
 field SubmissionSnapshot.submission_id: str required
 field SubmissionSnapshot.workflow_id: str required
+class TimedOut(object)
 class ToolCallObservation(StrictModel)
+field ToolCallObservation.args_digest: str | None = None
+field ToolCallObservation.call_id: str | None = None
 field ToolCallObservation.duration_ms: int | None = None
+field ToolCallObservation.result_excerpt: str | None = None
 field ToolCallObservation.started_at_ms: int required
 field ToolCallObservation.status: Literal['succeeded', 'failed', 'unknown', 'unfinished'] required
 field ToolCallObservation.tool: str required
@@ -355,16 +628,23 @@ class TranscriptEntry(StrictModel)
 field TranscriptEntry.at_ms: int | None = None
 field TranscriptEntry.role: Literal['assistant', 'tool', 'result', 'error', 'stderr', 'stdout', 'note'] required
 field TranscriptEntry.text: str required
+class Trial(StrictModel, Generic[~CandidateT, ~CaseT])
+field Trial.candidate: ~CandidateT required
+field Trial.case: BenchCase required
+class ValidatedSignal(object)
+field ValidatedSignal.actor: str required
+field ValidatedSignal.payload: object required
 class WorkflowAgentEngine(object)
 method WorkflowAgentEngine.cancel_run -> str
 param WorkflowAgentEngine.cancel_run(run_id) [pos0|kw]: str required
+property WorkflowAgentEngine.event_waits: EventWaits
 method WorkflowAgentEngine.get_attempt_environment -> dict[str, object] | None
 param WorkflowAgentEngine.get_attempt_environment(workflow_run_id) [pos0|kw]: str required
 param WorkflowAgentEngine.get_attempt_environment(attempt_id) [pos1|kw]: str required
 method WorkflowAgentEngine.get_attempt_session -> AttemptSessionSnapshot | None
 param WorkflowAgentEngine.get_attempt_session(workflow_run_id) [pos0|kw]: str required
 param WorkflowAgentEngine.get_attempt_session(attempt_id) [pos1|kw]: str required
-property WorkflowAgentEngine.ledger: WorkflowLedger
+property WorkflowAgentEngine.ledger: WorkflowStore
 method WorkflowAgentEngine.register_agent -> WorkflowAgentEngine
 param WorkflowAgentEngine.register_agent(agent) [pos0|kw]: AgentDefinition[InputT, OutputT] required
 method WorkflowAgentEngine.register_engine -> WorkflowAgentEngine
@@ -374,6 +654,11 @@ param WorkflowAgentEngine.register_model(model) [pos0|kw]: ModelDefinition requi
 method WorkflowAgentEngine.register_workflow -> WorkflowAgentEngine
 param WorkflowAgentEngine.register_workflow(workflow) [pos0|kw]: WorkflowDefinition[InputT, OutputT] required
 method WorkflowAgentEngine.start -> None
+method WorkflowAgentEngine.steer_agent_attempt -> SteerRecord
+param WorkflowAgentEngine.steer_agent_attempt(run_id) [pos0]: str required
+param WorkflowAgentEngine.steer_agent_attempt(step_id) [pos1]: str required
+param WorkflowAgentEngine.steer_agent_attempt(expected_attempt) [pos2]: str required
+param WorkflowAgentEngine.steer_agent_attempt(message) [pos3]: str | BaseModel required
 method WorkflowAgentEngine.stop -> None
 method WorkflowAgentEngine.submit_workflow -> str
 param WorkflowAgentEngine.submit_workflow(workflow_id) [pos0|kw]: str required
@@ -391,13 +676,18 @@ field WorkflowDefinition.handler: Callable[[WorkflowContext[InputT]], Awaitable[
 field WorkflowDefinition.id: str required
 field WorkflowDefinition.input_model: type[InputT] required
 field WorkflowDefinition.output_model: type[OutputT] required
+field WorkflowDefinition.quota: WorkflowQuota required
 field WorkflowDefinition.retired: bool = False
-field WorkflowDefinition.run_timeout_ms: int required
 field WorkflowDefinition.version: str required
 class WorkflowLedger(object)
+method WorkflowLedger.acknowledge -> None
+param WorkflowLedger.acknowledge(seq) [pos0|kw]: int required
+method WorkflowLedger.active_runs -> tuple[WorkflowRunRecord, ...]
+param WorkflowLedger.active_runs(limit) [pos0|kw]: int required
 method WorkflowLedger.close -> None
 method WorkflowLedger.due -> tuple[AdmissionCandidate, ...]
 param WorkflowLedger.due(now_iso) [pos0|kw]: str | None = None
+method WorkflowLedger.expire_queued -> None
 method WorkflowLedger.fail -> AdmissionSnapshot
 param WorkflowLedger.fail(candidate) [pos0|kw]: AdmissionCandidate required
 param WorkflowLedger.fail(failure_reason) [pos1|kw]: str required
@@ -408,6 +698,17 @@ param WorkflowLedger.get_submission(workflow_id) [pos0|kw]: str required
 param WorkflowLedger.get_submission(submission_id) [pos1|kw]: str required
 method WorkflowLedger.journal -> RunJournal
 param WorkflowLedger.journal(run_id) [pos0|kw]: str required
+method WorkflowLedger.observations -> tuple[tuple[int, WorkflowObservation | None], ...]
+param WorkflowLedger.observations(limit) [pos0|kw]: int required
+method WorkflowLedger.observe -> None
+param WorkflowLedger.observe(enabled) [pos0|kw]: bool required
+method WorkflowLedger.open_agent_attempts -> tuple[tuple[str, AttemptRecord], ...]
+method WorkflowLedger.purge_payloads -> PurgeCounts
+param WorkflowLedger.purge_payloads(now_iso) [pos0|kw]: str required
+param WorkflowLedger.purge_payloads(cutoff_iso) [pos1|kw]: str required
+method WorkflowLedger.read_only -> WorkflowLedger
+param WorkflowLedger.read_only(path) [pos0|kw]: str | Path required
+method WorkflowLedger.read_snapshot -> Iterator[WorkflowLedger]
 method WorkflowLedger.record_submission -> SubmissionReceipt
 param WorkflowLedger.record_submission(workflow_id) [pos0|kw]: str required
 param WorkflowLedger.record_submission(payload) [pos1|kw]: object required
@@ -419,6 +720,11 @@ method WorkflowLedger.retry -> AdmissionSnapshot
 param WorkflowLedger.retry(candidate) [pos0|kw]: AdmissionCandidate required
 param WorkflowLedger.retry(failure_reason) [pos1|kw]: str required
 param WorkflowLedger.retry(now_iso) [pos2|kw]: str | None = None
+method WorkflowLedger.runs -> tuple[WorkflowRunRecord, ...]
+param WorkflowLedger.runs(limit) [pos0|kw]: int required
+param WorkflowLedger.runs(status) [pos1|kw]: str | None = None
+method WorkflowLedger.wake_waiting -> None
+param WorkflowLedger.wake_waiting(every) [kw]: bool = False
 class WorkflowObservation(object)
 field WorkflowObservation.agent_id: str | None = None
 field WorkflowObservation.at: str required
@@ -433,7 +739,11 @@ field WorkflowObservation.type: ObservationType required
 field WorkflowObservation.version: str | None = None
 field WorkflowObservation.workflow_id: str required
 field WorkflowObservation.workflow_run_id: str | None = None
-alias WorkflowObserver = Callable[[WorkflowObservation], NoneType]
+alias WorkflowObserver = Callable[[agentengine.records.WorkflowObservation], NoneType]
+class WorkflowQuota(StrictModel)
+field WorkflowQuota.max_cost_usd: float | None = None
+field WorkflowQuota.max_tokens: int | None = None
+field WorkflowQuota.timeout_ms: int required
 class WorkflowRetentionStore(object)
 method WorkflowRetentionStore.sweep -> PurgeCounts
 param WorkflowRetentionStore.sweep(now_ms) [pos0|kw]: int | None = None
@@ -448,12 +758,14 @@ field WorkflowRunLine.status: str required
 field WorkflowRunLine.step_counts: dict[str, int] required
 field WorkflowRunLine.steps: tuple[WorkflowStepLine, ...] required
 field WorkflowRunLine.submission_id: str | None required
+field WorkflowRunLine.usage: AttemptUsage | None = None
 field WorkflowRunLine.version: str | None required
 field WorkflowRunLine.workflow_id: str required
 field WorkflowRunLine.workflow_run_id: str required
 class WorkflowRunRecord(object)
 field WorkflowRunRecord.created_at: str required
 field WorkflowRunRecord.deadline_at: str required
+field WorkflowRunRecord.failure_reason: str | None = None
 field WorkflowRunRecord.id: str required
 field WorkflowRunRecord.status: RunStatus required
 field WorkflowRunRecord.submission_id: str required
@@ -463,24 +775,72 @@ field WorkflowRunsReport.limit: int required
 field WorkflowRunsReport.runs: tuple[WorkflowRunLine, ...] required
 field WorkflowRunsReport.status: str | None required
 method WorkflowRunsReport.as_json_data -> dict[str, object]
+class WorkflowSteerLine(object)
+field WorkflowSteerLine.attempt_id: str required
+field WorkflowSteerLine.message: str | None = None
+field WorkflowSteerLine.reason: str | None = None
+field WorkflowSteerLine.requested_at: str required
+field WorkflowSteerLine.seq: int required
+field WorkflowSteerLine.settled_at: str | None = None
+field WorkflowSteerLine.status: str required
 class WorkflowStepLine(object)
 field WorkflowStepLine.agent_id: str | None = None
 field WorkflowStepLine.attempt_diagnostics: tuple[AttemptDiagnostic, ...] = ()
 field WorkflowStepLine.attempts: int required
 field WorkflowStepLine.failed_attempts: int required
 field WorkflowStepLine.failure_reason: str | None = None
+field WorkflowStepLine.inherited_tool_calls: int = 0
 field WorkflowStepLine.key: str required
 field WorkflowStepLine.kind: str required
 field WorkflowStepLine.status: str required
+field WorkflowStepLine.steers: tuple[WorkflowSteerLine, ...] = ()
+field WorkflowStepLine.tool_calls: int = 0
+protocol WorkflowStore(Protocol)
+method WorkflowStore.acknowledge -> None
+param WorkflowStore.acknowledge(seq) [pos0|kw]: int required
+method WorkflowStore.active_runs -> tuple[WorkflowRunRecord, ...]
+param WorkflowStore.active_runs(limit) [pos0|kw]: int required
+method WorkflowStore.due -> tuple[AdmissionCandidate, ...]
+param WorkflowStore.due(now_iso) [pos0|kw]: str | None = None
+method WorkflowStore.expire_queued -> None
+method WorkflowStore.get_run -> WorkflowRunRecord | None
+param WorkflowStore.get_run(run_id) [pos0|kw]: str required
+method WorkflowStore.get_submission -> SubmissionSnapshot | None
+param WorkflowStore.get_submission(workflow_id) [pos0|kw]: str required
+param WorkflowStore.get_submission(submission_id) [pos1|kw]: str required
+method WorkflowStore.journal -> RunJournal
+param WorkflowStore.journal(run_id) [pos0|kw]: str required
+method WorkflowStore.observations -> tuple[tuple[int, WorkflowObservation | None], ...]
+param WorkflowStore.observations(limit) [pos0|kw]: int required
+method WorkflowStore.observe -> None
+param WorkflowStore.observe(enabled) [pos0|kw]: bool required
+method WorkflowStore.open_agent_attempts -> tuple[tuple[str, AttemptRecord], ...]
+method WorkflowStore.purge_payloads -> PurgeCounts
+param WorkflowStore.purge_payloads(now_iso) [pos0|kw]: str required
+param WorkflowStore.purge_payloads(cutoff_iso) [pos1|kw]: str required
+method WorkflowStore.read_snapshot -> AbstractContextManager[WorkflowStore]
+method WorkflowStore.record_submission -> SubmissionReceipt
+param WorkflowStore.record_submission(workflow_id) [pos0|kw]: str required
+param WorkflowStore.record_submission(payload) [pos1|kw]: object required
+param WorkflowStore.record_submission(submission_id) [kw]: str | None = None
+method WorkflowStore.resolve -> AdmissionSnapshot
+param WorkflowStore.resolve(candidate) [pos0|kw]: AdmissionCandidate required
+param WorkflowStore.resolve(definition) [pos1|kw]: AdmittableWorkflow | None required
+method WorkflowStore.runs -> tuple[WorkflowRunRecord, ...]
+param WorkflowStore.runs(limit) [pos0|kw]: int required
+param WorkflowStore.runs(status) [pos1|kw]: str | None = None
+method WorkflowStore.wake_waiting -> None
+param WorkflowStore.wake_waiting(every) [kw]: bool = False
 function build_workflow_runs_report -> WorkflowRunsReport
-param build_workflow_runs_report(path) [pos0|kw]: str | Path required
+param build_workflow_runs_report(path) [pos0|kw]: WorkflowStore | str | Path required
 param build_workflow_runs_report(limit) [kw]: int = 20
 param build_workflow_runs_report(status) [kw]: str | None = None
+param build_workflow_runs_report(include_steer_messages) [kw]: bool = False
 function configure_observation_outbox -> None
-param configure_observation_outbox(ledger) [pos0|kw]: WorkflowLedger required
+param configure_observation_outbox(ledger) [pos0|kw]: WorkflowStore required
 param configure_observation_outbox(enabled) [kw]: bool required
 function deliver_observations -> int
-param deliver_observations(ledger) [pos0|kw]: WorkflowLedger required
+param deliver_observations(ledger) [pos0|kw]: WorkflowStore required
 param deliver_observations(observer) [pos1|kw]: WorkflowObserver required
 param deliver_observations(limit) [kw]: int = 1000
 function execute_workflow_run -> OutputT
@@ -489,6 +849,9 @@ param execute_workflow_run(run_id) [pos1|kw]: str required
 param execute_workflow_run(definition) [pos2|kw]: WorkflowDefinition[InputT, OutputT] required
 param execute_workflow_run(agent_runner) [pos3|kw]: IsolatedAgentRunner | None = None
 param execute_workflow_run(capacity) [pos4|kw]: asyncio.Semaphore | None = None
+param execute_workflow_run(event_waits) [kw]: EventWaits | None = None
+function improvement_workflow -> WorkflowDefinition[ImprovementInput[CandidateT, CaseT], ImprovementReport[CandidateT]]
+param improvement_workflow(improvement) [pos0|kw]: Improvement[CandidateT, CaseT] required
 function invoke_agent -> OutputT
 param invoke_agent(definition) [pos0|kw]: AgentDefinition[InputT, OutputT] required
 param invoke_agent(transport) [pos1|kw]: AgentTransport required
@@ -498,6 +861,7 @@ param invoke_agent(attempt_id) [kw]: str required
 param invoke_agent(validation_errors) [kw]: tuple[str, ...] = ()
 function parse_observations -> AttemptObservations
 param parse_observations(raw) [pos0|kw]: str | None required
+param parse_observations(secrets) [pos1|kw]: Sequence[str] | None = ()
 function preflight_legacy_cutover -> CutoverReport
 param preflight_legacy_cutover(legacy_snapshot) [pos0|kw]: Path required
 param preflight_legacy_cutover(python_target) [pos1|kw]: Path | None = None

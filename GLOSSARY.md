@@ -71,6 +71,8 @@ _Éviter_ : Connexion MCP, credential, montage.
 
 **Reçu technique de terminaison** : Observation durable du code de sortie d’une instance précise, écrite par le runner ou son launcher. Permet la reprise après crash sans réexécution ; ne prouve pas la justesse métier.
 
+**Appels hérités d'une tentative** : Appels d'outils de la tentative précédente d'une même étape d'agent, terminée sans sortie valide, transmis à la tentative suivante (`PriorAttemptOutcomes`, Conserver dans le journal les appels d'outils terminés d'une tentative d'agent interrompue, exposés à la reprise). `done` : fin observée ; `in_doubt` : commencé sans résultat observé, effet inconnu. Distincts des appels nouveaux de la tentative, y compris dans les compteurs de `runs-report` (`inherited_tool_calls`).
+
 **Transcript de tentative** : Contenu masqué et borné d'une tentative d'agent (messages, outils, résultats, erreurs, fin de stderr), publié dans ses observations seulement si le moteur l'active (`EngineConfig.transcript`, Transcript optionnel des tentatives d'agent (opt-in par moteur, masqué, borné)). Jamais de valeur de secret injecté.
 _Éviter_ : Journal, logs du Pod, payload de sortie.
 
@@ -127,8 +129,16 @@ Workflow écrit comme une coroutine Python `async def` ordinaire ; le contrôle 
 _Éviter_ : graphe, DAG pour désigner un workflow V2.
 
 ### Étape durable
-Appel `ctx.step.code|agent|now|sleep` identifié par une clé explicite unique dans le run, dont l'issue est journalisée avant d'être consommée. Une étape a une ou plusieurs tentatives.
+Appel `ctx.step.code|agent|now|sleep|workflow|wait_for_event` identifié par une clé explicite unique dans le run, dont l'issue est journalisée avant d'être consommée. Une étape a une ou plusieurs tentatives.
 _Éviter_ : nœud, tentative.
+
+### Attente d'événement
+Étape durable `wait_for_event` : le handler attend un événement typé que l'hôte livre (`event_waits.signal`), ou une échéance. Une approbation humaine est un événement (Demande d'action humaine à l'initiative du workflow OU de l'agent, puis reprise durable).
+_Éviter_ : étape d'approbation, trigger.
+
+### Run suspendu
+Run `waiting` : il n'a plus que des attentes d'événement, ne tient ni slot, ni tentative, ni coroutine, et reprend par replay.
+_Éviter_ : run en pause (action d'un opérateur, Pause et reprise opérateur d'un run durable, journalisées (gel sans annulation)).
 
 ### Replay
 Réexécution du handler depuis le début lors d'une reprise : les étapes journalisées rendent leur issue persistée sans réexécution physique.
@@ -139,6 +149,18 @@ _Éviter_ : retry (nouvelle tentative), reprise par checkpoint.
 
 ### Résultat inconnu
 Issue d'une tentative démarrée et non committée dont l'effet a pu avoir lieu (crash, arrêt, résultat distant irrécupérable). Relancée seulement pour une étape idempotente, sinon le run est `indeterminate`.
+
+### Amélioration mesurée
+Boucle qui propose une modification d'un candidat (prompt, règle, skill…), la compare à l'actuel sur des cas de test cachés et rend un verdict. Elle n'adopte rien.
+_Éviter_ : auto-modification, optimisation en ligne.
+
+### Message de guidage (Messages de guidage durables injectés dans une tentative d'agent en cours (steering mid-turn))
+Texte (ou modèle Pydantic sérialisé en JSON) remis à la session d'une tentative d'agent **en cours**, sans la relancer : `steer_agent_attempt`. Journalisé `requested` avant la remise, puis `delivered`, `refused` ou `unknown`, et `confirmed` quand le worker a la preuve qu'il est entré dans la conversation du moteur ; jamais remis deux fois ni au rejeu. Moteurs fournis : sur option `steer=True`. Il ne change ni le modèle, ni les droits, ni l'environnement, ni le schéma de sortie.
+_Éviter_ : relance, reprise de session (après la fin), demande humaine (à l'initiative de l'agent).
+
+### Banc d'essai
+Ensemble de cas (`BenchCase`), définis à la main ou tirés de l'historique, séparés par le framework en cas de réglage, montrés à l'agent qui propose, et cas de test, cachés.
+_Éviter_ : benchmark pour désigner BENCH.md, qui compare des produits.
 
 ### Version épinglée
 Version de définition (`id@version`) fixée à un run impératif au passage de `queued` à `running`, après l’admission ; le run n'est jamais rejoué avec une autre version.

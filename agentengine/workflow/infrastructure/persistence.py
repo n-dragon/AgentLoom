@@ -10,6 +10,7 @@ from __future__ import annotations
 import json
 import re
 import sqlite3
+import time
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
@@ -17,8 +18,9 @@ from pathlib import Path
 from typing import Iterator, Literal, cast
 from uuid import uuid4
 
-from ..application.ports import RunJournal
+from ..application.ports import AttemptRecord, RunJournal
 from ..domain.canonical import canonical_json as _canonical
+from ..domain.records import PurgeCounts, WorkflowObservation
 from ..domain.records import AdmissionCandidate as AdmissionCandidate
 from ..domain.records import AdmissionSnapshot as AdmissionSnapshot
 from ..domain.records import AdmissionStatus as AdmissionStatus
@@ -27,13 +29,13 @@ from ..domain.records import RunStatus as RunStatus
 from ..domain.records import SubmissionReceipt as SubmissionReceipt
 from ..domain.records import SubmissionSnapshot as SubmissionSnapshot
 from ..domain.records import WorkflowRunRecord as WorkflowRunRecord
-from .journal import SqliteRunJournal
+from .journal import SqliteRunJournal, attempt_record, close_open_steps
 from .timestamps import parse_timestamp as _parse_timestamp
 from .timestamps import timestamp as _timestamp
 
 
 PYTHON_DATABASE_ID = 0x41475059  # "AGPY"; reject TS and unrelated SQLite files.
-SCHEMA_VERSION = 9
+SCHEMA_VERSION = 11
 _TERMINAL_ADMISSION = frozenset(("admitted", "failed", "skipped"))
 _FAILURE_REASON = re.compile(r"^[a-z][a-z0-9_:-]{0,63}$", re.ASCII)
 
@@ -86,6 +88,8 @@ def check_workflow_schema(db: sqlite3.Connection, version: int) -> None:
         names.extend(("wf_imperative_runs", "wf_imperative_steps", "wf_imperative_attempts"))
     if version >= 4:
         names.append("wf_payload_retention")
+    if version >= 11:
+        names.append("wf_event_waits")
     for name in names:
         exists = db.execute(
             "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (name,),
@@ -102,12 +106,18 @@ def check_workflow_schema(db: sqlite3.Connection, version: int) -> None:
             raise LedgerError("workflow_python_schema_invalid")
     if version >= 9 and "environment_json" not in attempt_columns:
         raise LedgerError("workflow_python_schema_invalid")
+    if version >= 10 and db.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='wf_attempt_steers'"
+    ).fetchone() is None:
+        raise LedgerError("workflow_python_schema_invalid")
     if version >= 8:
         # Fresh and migrated v8 files share one step table: 'workflow' kind allowed.
         sql = db.execute(
             "SELECT sql FROM sqlite_master WHERE type='table' AND name='wf_imperative_steps'"
         ).fetchone()
         if sql is None or "'workflow'" not in str(sql[0]):
+            raise LedgerError("workflow_python_schema_invalid")
+        if version >= 11 and "'wait_for_event'" not in str(sql[0]):
             raise LedgerError("workflow_python_schema_invalid")
 
 
@@ -122,6 +132,7 @@ class WorkflowLedger:
         filename = str(path)
         if not filename or filename == ":memory:" or filename.startswith("file:"):
             raise ValueError("workflow_storage_path_invalid")
+        self._path = Path(filename).resolve()  # read_snapshot reopens it, whatever the cwd becomes
         self._db = sqlite3.connect(filename, isolation_level=None, timeout=5)
         self._db.row_factory = sqlite3.Row
         try:
@@ -129,6 +140,43 @@ class WorkflowLedger:
         except BaseException:
             self._db.close()
             raise
+
+    @classmethod
+    def read_only(cls, path: str | Path) -> WorkflowLedger:
+        """Open an existing ledger for reads only: no creation, no migration, no write (UI opérateur — liste des derniers workflows exécutés (runs / étapes / échecs))."""
+        file = Path(path)
+        if not file.is_file():
+            raise ValueError("workflow_database_missing")
+        ledger = cls.__new__(cls)
+        ledger._path = file.resolve()
+        # Read-only URI: never open a TS/Bun database for writes.
+        ledger._db = sqlite3.connect(file.resolve().as_uri() + "?mode=ro", uri=True)
+        ledger._db.isolation_level = None  # explicit transactions, as in __init__
+        ledger._db.row_factory = sqlite3.Row
+        try:
+            ledger._db.execute("PRAGMA query_only=ON")
+            if ledger._db.execute("PRAGMA application_id").fetchone()[0] != PYTHON_DATABASE_ID:
+                raise ValueError("workflow_python_database_required")
+            if ledger._db.execute("PRAGMA user_version").fetchone()[0] != SCHEMA_VERSION:
+                raise LedgerError("workflow_python_schema_version")  # the engine migrates it on start
+        except BaseException:
+            ledger._db.close()
+            raise
+        return ledger
+
+    @contextmanager
+    def read_snapshot(self) -> Iterator[WorkflowLedger]:
+        if self._db.in_transaction and self._db.execute("PRAGMA query_only").fetchone()[0]:
+            yield self  # already a snapshot view: keep its snapshot, its owner closes it
+            return
+        view = WorkflowLedger.read_only(self._path)
+        try:
+            # SQLite pins a read transaction's snapshot at its first read, so read now.
+            view._db.execute("BEGIN")
+            view._db.execute("SELECT 1 FROM wf_runs LIMIT 1").fetchone()
+            yield view
+        finally:
+            view._db.close()
 
     def close(self) -> None:
         self._db.close()
@@ -150,7 +198,7 @@ class WorkflowLedger:
         version = 0
         if marker == PYTHON_DATABASE_ID:
             version = int(self._db.execute("PRAGMA user_version").fetchone()[0])
-            if version not in (1, 2, 3, 4, 5, 6, 7, 8, SCHEMA_VERSION):
+            if version not in (1, 2, 3, 4, 5, 6, 7, 8, 9, 10, SCHEMA_VERSION):
                 raise LedgerError("workflow_python_schema_version")
             check_workflow_schema(self._db, version)
 
@@ -160,7 +208,7 @@ class WorkflowLedger:
         self._db.execute("PRAGMA busy_timeout=5000")
         migrating = version < SCHEMA_VERSION
         if migrating:
-            # Table rebuilds (v3, v8) drop a referenced table. The pragma is a
+            # Table rebuilds (v3, v8, v11) drop a referenced table. The pragma is a
             # no-op inside a transaction, so it is set before BEGIN; integrity
             # is checked inside the migration transaction (see below).
             self._db.execute("PRAGMA foreign_keys=OFF")
@@ -388,6 +436,95 @@ class WorkflowLedger:
                     row[1] for row in self._db.execute("PRAGMA table_info(wf_imperative_attempts)")
                 }:
                     self._db.execute("ALTER TABLE wf_imperative_attempts ADD COLUMN environment_json TEXT")
+            if version < 10:
+                # v10: steering messages sent to a running agent attempt (Messages de guidage durables injectés dans une tentative d'agent en cours (steering mid-turn)).
+                self._db.execute("""
+                    CREATE TABLE IF NOT EXISTS wf_attempt_steers(
+                        seq INTEGER PRIMARY KEY AUTOINCREMENT,
+                        run_id TEXT NOT NULL,
+                        step_key TEXT NOT NULL,
+                        attempt_id TEXT NOT NULL REFERENCES wf_imperative_attempts(id),
+                        status TEXT NOT NULL CHECK(status IN ('requested','delivered','confirmed','refused','unknown')),
+                        message_text TEXT,
+                        requested_at TEXT NOT NULL,
+                        settled_at TEXT,
+                        reason TEXT
+                    )
+                """)
+                self._db.execute(
+                    "CREATE INDEX IF NOT EXISTS wf_attempt_steers_attempt ON wf_attempt_steers(attempt_id,seq)"
+                )
+            if version < 11:
+                # v11: event waits (Demande d'action humaine à l'initiative du workflow OU de l'agent, puis reprise durable) and runs suspended on them (`waiting`).
+                # SQLite cannot alter a CHECK: rebuild both tables, rows intact.
+                schema_v11 = """
+                    CREATE TABLE wf_runs_v11(
+                        id TEXT PRIMARY KEY,
+                        submission_scope TEXT NOT NULL,
+                        submission_key TEXT NOT NULL,
+                        workflow_key TEXT NOT NULL,
+                        status TEXT NOT NULL CHECK(status IN (
+                           'queued','running','waiting','completed','failed','cancelled','timed_out','indeterminate'
+                        )),
+                        created_at TEXT NOT NULL,
+                        deadline_at TEXT NOT NULL,
+                        UNIQUE(submission_scope,submission_key,workflow_key),
+                        FOREIGN KEY(submission_scope,submission_key,workflow_key)
+                          REFERENCES wf_submission_admissions(submission_scope,submission_key,workflow_key)
+                    );
+                    INSERT INTO wf_runs_v11
+                        (id,submission_scope,submission_key,workflow_key,status,created_at,deadline_at)
+                    SELECT id,submission_scope,submission_key,workflow_key,status,created_at,deadline_at
+                    FROM wf_runs;
+                    DROP TABLE wf_runs;
+                    ALTER TABLE wf_runs_v11 RENAME TO wf_runs;
+                    CREATE INDEX wf_runs_queue ON wf_runs(status,created_at);
+                    CREATE TABLE wf_imperative_steps_v11(
+                        run_id TEXT NOT NULL REFERENCES wf_runs(id),
+                        step_key TEXT NOT NULL,
+                        seq INTEGER NOT NULL,
+                        kind TEXT NOT NULL CHECK(kind IN ('code','agent','now','sleep','workflow','wait_for_event')),
+                        agent_id TEXT,
+                        input_digest TEXT NOT NULL,
+                        idempotent INTEGER NOT NULL CHECK(idempotent IN (0,1)),
+                        max_attempts INTEGER NOT NULL CHECK(max_attempts>=1),
+                        status TEXT NOT NULL CHECK(status IN (
+                            'running','waiting','completed','failed','indeterminate'
+                        )),
+                        output_json TEXT,
+                        failure_reason TEXT,
+                        wake_at_ms INTEGER,
+                        model_plan TEXT,
+                        PRIMARY KEY(run_id,step_key), UNIQUE(run_id,seq)
+                    );
+                    INSERT INTO wf_imperative_steps_v11
+                        (run_id,step_key,seq,kind,agent_id,input_digest,idempotent,max_attempts,
+                         status,output_json,failure_reason,wake_at_ms,model_plan)
+                    SELECT run_id,step_key,seq,kind,agent_id,input_digest,idempotent,max_attempts,
+                           status,output_json,failure_reason,wake_at_ms,model_plan
+                    FROM wf_imperative_steps;
+                    DROP TABLE wf_imperative_steps;
+                    ALTER TABLE wf_imperative_steps_v11 RENAME TO wf_imperative_steps;
+                    CREATE TABLE wf_event_waits(
+                        run_id TEXT NOT NULL,
+                        step_key TEXT NOT NULL,
+                        wait_id TEXT NOT NULL UNIQUE,
+                        resolution TEXT CHECK(resolution IN ('received','timed_out')),
+                        resolved_at_ms INTEGER,
+                        actor TEXT,
+                        CHECK (
+                            (resolution IS NULL AND resolved_at_ms IS NULL AND actor IS NULL) OR
+                            (resolution IS 'received' AND resolved_at_ms IS NOT NULL AND actor IS NOT NULL) OR
+                            (resolution IS 'timed_out' AND resolved_at_ms IS NOT NULL AND actor IS NULL)
+                        ),
+                        PRIMARY KEY(run_id,step_key),
+                        FOREIGN KEY(run_id,step_key)
+                            REFERENCES wf_imperative_steps(run_id,step_key) ON DELETE CASCADE
+                    );
+                """
+                for statement in schema_v11.split(";"):
+                    if statement.strip():
+                        self._db.execute(statement)
             if migrating:
                 # foreign_key_check works with enforcement OFF. It runs inside
                 # the transaction, before user_version: a violation rolls the
@@ -414,17 +551,28 @@ class WorkflowLedger:
     def record_submission(
         self, workflow_id: str, payload: object, *, submission_id: str | None = None,
     ) -> SubmissionReceipt:
-        """Every call represents a new submission; IDs are generated by default."""
+        """A new submission, with a generated id by default.
+
+        A caller-chosen `submission_id` is idempotent (Soumission idempotente : même id et même entrée rendent la soumission existante): the same id with
+        the same input returns the existing submission and its current
+        admission, without a new row; another input is `submission_conflict`.
+        The comparison uses the input digest, which outlives payload retention.
+        """
         scope = submission_scope(workflow_id)
         identifier = submission_id if submission_id is not None else str(uuid4())
         submission_key, workflow_key = _identity(identifier), _identity(workflow_id)
         text, digest = _canonical(payload)
         with self._transaction():
-            if self._db.execute(
-                "SELECT 1 FROM wf_submissions WHERE submission_scope=? AND submission_key=?",
+            existing = self._db.execute(
+                "SELECT digest FROM wf_submissions WHERE submission_scope=? AND submission_key=?",
                 (scope, submission_key),
-            ).fetchone() is not None:
-                raise LedgerError("workflow_submission_store_corrupt")
+            ).fetchone()
+            if existing is not None:
+                if existing["digest"] != digest:
+                    raise LedgerError("submission_conflict")
+                return SubmissionReceipt(
+                    workflow_id, identifier, self._admission(workflow_id, identifier),
+                )
             self._db.execute(
                 "INSERT INTO wf_submissions VALUES(?,?,?,?,?,?,?)",
                 (scope, submission_key, 1, digest, text,
@@ -630,12 +778,165 @@ class WorkflowLedger:
         """Durable journal of one run in this database (`RunJournal` port)."""
         return SqliteRunJournal(self, run_id)
 
-    def get_run(self, run_id: str) -> WorkflowRunRecord | None:
-        row = self._db.execute("SELECT * FROM wf_runs WHERE id=?", (run_id,)).fetchone()
-        if row is None:
-            return None
+    _RUNS = (
+        "SELECT r.*, i.failure_reason FROM wf_runs r LEFT JOIN wf_imperative_runs i ON i.run_id=r.id "
+    )
+
+    @staticmethod
+    def _run_record(row: sqlite3.Row) -> WorkflowRunRecord:
         return WorkflowRunRecord(
             row["id"], parse_identity(row["workflow_key"]),
             parse_identity(row["submission_key"]), row["status"],
-            row["created_at"], row["deadline_at"],
+            row["created_at"], row["deadline_at"], row["failure_reason"],
         )
+
+    def get_run(self, run_id: str) -> WorkflowRunRecord | None:
+        row = self._db.execute(self._RUNS + "WHERE r.id=?", (run_id,)).fetchone()
+        return None if row is None else self._run_record(row)
+
+    def runs(self, limit: int, status: str | None = None) -> tuple[WorkflowRunRecord, ...]:
+        rows = self._db.execute(
+            self._RUNS + "WHERE (? IS NULL OR r.status=?) ORDER BY r.created_at DESC, r.id DESC LIMIT ?",
+            (status, status, limit),
+        ).fetchall()
+        return tuple(self._run_record(row) for row in rows)
+
+    def active_runs(self, limit: int) -> tuple[WorkflowRunRecord, ...]:
+        rows = self._db.execute(
+            "SELECT id FROM wf_runs WHERE status IN ('queued','running') ORDER BY created_at LIMIT ?",
+            (limit,),
+        ).fetchall()
+        runs = (self.get_run(cast(str, row["id"])) for row in rows)
+        return tuple(run for run in runs if run is not None)
+
+    def expire_queued(self) -> None:
+        # A queued run consumes its deadline even while all worker slots are occupied.
+        with self._transaction():
+            self._db.execute(
+                "UPDATE wf_runs SET status='timed_out' WHERE status='queued' AND deadline_at<=?",
+                (_timestamp(),),
+            )
+            suspended = self._db.execute(
+                "SELECT id FROM wf_runs WHERE status='waiting' AND deadline_at<=?", (_timestamp(),),
+            ).fetchall()
+            for row in suspended:
+                self._db.execute("UPDATE wf_runs SET status='timed_out' WHERE id=?", (row["id"],))
+                close_open_steps(self._db, cast(str, row["id"]), "workflow_deadline_exceeded")
+
+    def wake_waiting(self, *, every: bool = False) -> None:
+        with self._transaction():
+            self._db.execute(
+                "UPDATE wf_runs SET status='running' WHERE status='waiting' AND (? OR EXISTS("
+                "SELECT 1 FROM wf_imperative_steps s WHERE s.run_id=wf_runs.id "
+                "AND s.kind='wait_for_event' AND s.status='waiting' AND s.wake_at_ms<=?))",
+                (every, int(time.time() * 1000)),
+            )
+
+    def open_agent_attempts(self) -> tuple[tuple[str, AttemptRecord], ...]:
+        rows = self._db.execute(
+            "SELECT a.* FROM wf_imperative_attempts a JOIN wf_imperative_steps s "
+            "ON s.run_id=a.run_id AND s.step_key=a.step_key WHERE s.kind='agent' "
+            "AND (a.status='running' OR (a.status='committed' AND a.cleaned_at IS NULL)) "
+            "ORDER BY a.started_at",
+        ).fetchall()
+        return tuple((cast(str, row["run_id"]), attempt_record(row)) for row in rows)
+
+    def observe(self, enabled: bool) -> None:
+        from .outbox import install_observation_triggers  # outbox imports this module
+        with self._transaction():
+            install_observation_triggers(self._db, enabled=enabled)
+
+    def observations(self, limit: int) -> tuple[tuple[int, WorkflowObservation | None], ...]:
+        from .outbox import read_observations
+        return read_observations(self._db, limit)
+
+    def acknowledge(self, seq: int) -> None:
+        self._db.execute("DELETE FROM wf_observations WHERE seq=?", (seq,))
+
+    def purge_payloads(self, now_iso: str, cutoff_iso: str) -> PurgeCounts:
+        db = self._db
+        with self._transaction():
+            rows = db.execute("""
+                SELECT s.submission_scope,s.submission_key
+                FROM wf_submissions s
+                LEFT JOIN wf_payload_retention p
+                   ON p.submission_scope=s.submission_scope
+                  AND p.submission_key=s.submission_key
+                WHERE p.submission_scope IS NULL
+                  AND NOT EXISTS(
+                    SELECT 1 FROM wf_submission_admissions a
+                    LEFT JOIN wf_admission_progress ap
+                      ON ap.submission_scope=a.submission_scope
+                     AND ap.submission_key=a.submission_key
+                     AND ap.workflow_key=a.workflow_key
+                    WHERE a.submission_scope=s.submission_scope
+                      AND a.submission_key=s.submission_key
+                      AND (ap.status IS NULL OR ap.status NOT IN (
+                        'admitted','failed','skipped'
+                      ))
+                  )
+                  AND NOT EXISTS(
+                    SELECT 1 FROM wf_runs r
+                    WHERE r.submission_scope=s.submission_scope
+                      AND r.submission_key=s.submission_key
+                      AND r.status NOT IN (
+                        'completed','failed','cancelled','timed_out','indeterminate'
+                      )
+                  )
+                  AND NOT EXISTS(
+                    SELECT 1 FROM wf_runs r
+                    JOIN wf_imperative_attempts a ON a.run_id=r.id
+                    WHERE r.submission_scope=s.submission_scope
+                      AND r.submission_key=s.submission_key
+                      AND a.status='running'
+                  )
+            """).fetchall()
+            for row in rows:
+                db.execute(
+                    "INSERT OR IGNORE INTO wf_payload_retention VALUES(?,?,?)",
+                    (row["submission_scope"], row["submission_key"], now_iso),
+                )
+            submissions = db.execute("""
+                UPDATE wf_submissions SET payload_json=NULL
+                WHERE payload_json IS NOT NULL AND EXISTS(
+                    SELECT 1 FROM wf_payload_retention p
+                    WHERE p.submission_scope=wf_submissions.submission_scope
+                      AND p.submission_key=wf_submissions.submission_key
+                      AND p.terminal_at<=?
+                )
+            """, (cutoff_iso,)).rowcount
+            steps = db.execute("""
+                UPDATE wf_imperative_steps SET output_json=NULL
+                WHERE status='completed' AND output_json IS NOT NULL AND EXISTS(
+                    SELECT 1 FROM wf_runs r
+                    JOIN wf_payload_retention p
+                      ON p.submission_scope=r.submission_scope
+                     AND p.submission_key=r.submission_key
+                    WHERE r.id=wf_imperative_steps.run_id
+                      AND p.terminal_at<=?
+                )
+            """, (cutoff_iso,)).rowcount
+            runs = db.execute("""
+                UPDATE wf_imperative_runs SET result_json=NULL
+                WHERE result_json IS NOT NULL AND EXISTS(
+                    SELECT 1 FROM wf_runs r
+                    JOIN wf_payload_retention p
+                      ON p.submission_scope=r.submission_scope
+                     AND p.submission_key=r.submission_key
+                    WHERE r.id=wf_imperative_runs.run_id
+                      AND p.terminal_at<=?
+                )
+            """, (cutoff_iso,)).rowcount
+            # Steering messages are payloads too (Messages de guidage durables injectés dans une tentative d'agent en cours (steering mid-turn)): dropped with the run's outputs.
+            db.execute("""
+                UPDATE wf_attempt_steers SET message_text=NULL
+                WHERE message_text IS NOT NULL AND EXISTS(
+                    SELECT 1 FROM wf_runs r
+                    JOIN wf_payload_retention p
+                      ON p.submission_scope=r.submission_scope
+                     AND p.submission_key=r.submission_key
+                    WHERE r.id=wf_attempt_steers.run_id
+                      AND p.terminal_at<=?
+                )
+            """, (cutoff_iso,))
+            return PurgeCounts(submissions, steps + runs)

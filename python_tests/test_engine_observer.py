@@ -6,10 +6,10 @@ from pathlib import Path
 
 import pytest
 
-from agentengine import StrictModel, WorkflowContext, WorkflowDefinition
+from agentengine import StrictModel, WorkflowContext, WorkflowDefinition, WorkflowQuota
 from agentengine.agent.infrastructure.backends import AttemptStatus, BackendResult, ExecutionInstance, StartAttempt
 from agentengine.engine import EngineRuntimeConfig, WorkflowAgentEngine
-from agentengine.workflow.infrastructure.outbox import WorkflowObservation
+from agentengine import WorkflowObservation
 
 
 class In(StrictModel):
@@ -55,7 +55,7 @@ async def test_engine_publishes_complete_workflow_events(tmp_path: Path) -> None
     )
     engine.register_workflow(
         WorkflowDefinition[In, Out](
-            id="w", version="1", run_timeout_ms=10_000,
+            id="w", version="1", quota=WorkflowQuota(timeout_ms=10_000),
             input_model=In, output_model=Out, handler=handler,
         )
     )

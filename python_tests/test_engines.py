@@ -11,7 +11,9 @@ import pytest
 from pydantic import ValidationError
 
 from agentengine import ModelDefinition
-from agentengine.agent.infrastructure.engines import CLIEngine, EngineConfig, EngineContext, EngineError, WorkerRequest
+from agentengine.agent.infrastructure.engines import (
+    AcpEngine, AcpEngineConfig, CLIEngine, EngineConfig, EngineContext, EngineError, WorkerRequest,
+)
 from agentengine.agent.infrastructure.worker import run_worker
 
 
@@ -234,7 +236,7 @@ def test_worker_tool_metadata_never_exposes_command_args() -> None:
         }).encode(),
         json.dumps({
             "type": "tool_call", "subtype": "completed", "call_id": "call1",
-            "tool_call": {"ReadToolCall": {"result": "hidden-output"}},
+            "tool_call": {"ReadToolCall": {"result": "hidden-output " + "ghp_" + "C" * 36}},
         }).encode(),
     ))
     events = _tool_events(request, raw)
@@ -242,7 +244,9 @@ def test_worker_tool_metadata_never_exposes_command_args() -> None:
     assert events[0]["tool"] == "Read"
     assert events[1]["status"] == "unknown"
     assert "private" not in json.dumps(events)
-    assert "hidden-output" not in json.dumps(events)
+    # Conserver dans le journal les appels d'outils terminés d'une tentative d'agent interrompue, exposés à la reprise: the result only as a redacted, bounded excerpt, never raw.
+    assert events[1]["resultExcerpt"] == "hidden-output [REDACTED]"
+    assert "ghp_" not in json.dumps(events)
 
 
 @pytest.mark.parametrize(("provider", "exit_status"), [
@@ -642,3 +646,30 @@ def test_worker_accepts_a_final_object_with_many_line_start_children(
     result = _cursor_result(tmp_path, monkeypatch, f'Summary.\n{{"items": [\n{items}\n]}}')
     assert "outputFormatError" not in result
     assert len(cast(dict[str, list[object]], result["payload"])["items"]) == 100
+
+
+
+def _pool_context(provider: str, model: str, secrets: tuple[str, ...]) -> EngineContext:
+    return EngineContext(
+        run_id="r", attempt_id="a", input_payload={}, output_json_schema={},
+        model=ModelDefinition(id="m", provider=provider, options={"model": model}), secret_env=secrets,
+    )
+
+
+def test_attempt_secrets_outside_engine_pool_are_refused() -> None:
+    """Inject worker secrets from agent allowed_secrets (engine secret_env as pool): the runtime may only pick secret names from the engine's pool, for CLI and ACP engines."""
+    cli = CLIEngine(EngineConfig(id="cx", provider="codex", expected_version="1", secret_env=("CODEX_API_KEY",)))
+    acp = AcpEngine(AcpEngineConfig(id="acp", executable="agent", expected_version="1", secret_env=("TOKEN",)))
+    for engine, provider, model in ((cli, "codex", "gpt-5"), (acp, "acp", "default")):
+        with pytest.raises(EngineError, match="engine_secret_names_invalid"):
+            engine.command(_pool_context(provider, model, ("OTHER",)))
+    request = json.loads(acp.command(_pool_context("acp", "default", ()))[-1])
+    assert request.get("secret_env", []) == []
+
+
+def test_codex_agent_allowing_no_secret_of_the_pool_is_refused() -> None:
+    """Inject worker secrets from agent allowed_secrets (engine secret_env as pool): Codex needs at least one of its secrets; none allowed is refused before any start."""
+    cli = CLIEngine(EngineConfig(id="cx", provider="codex", expected_version="1", secret_env=("CODEX_API_KEY",)))
+    # Refused by the worker request model: the runner reports `engine_request_invalid`.
+    with pytest.raises(ValidationError, match="engine_config_invalid"):
+        cli.command(_pool_context("codex", "gpt-5", ()))

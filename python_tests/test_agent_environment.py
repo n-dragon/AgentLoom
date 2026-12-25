@@ -10,12 +10,12 @@ import tarfile
 from dataclasses import dataclass, field
 from pathlib import Path
 from re import Pattern
-from typing import Mapping
+from typing import Mapping, cast
 
 import pytest
 from pydantic import ValidationError
 
-from agentengine import AgentDefinition, ModelDefinition, StrictModel
+from agentengine import AgentDefinition, AgentQuota, ModelDefinition, StrictModel, WorkflowLedger, WorkflowQuota
 from agentengine.agent.infrastructure import bootstrap, worker
 from agentengine.agent.infrastructure.backends import (
     AttemptStatus, BackendError, CommandResult, EnvironmentPrepareError, ExecutionInstance,
@@ -285,6 +285,42 @@ def test_bootstrap_unpacks_runs_and_gates(tmp_path: Path) -> None:
     assert done.returncode == 0 and done.stdout.decode().split() == [str(workspace), str(workspace)]
 
 
+def test_private_inputs_survive_a_preparation_that_replaces_them(tmp_path: Path) -> None:
+    # config du workspace chargée par Claude Code, permissions OpenCode ouvertes par défaut: a repository checked out by the preparation brings a skill of the same name.
+    root = tmp_path.resolve()
+    (root / "review").mkdir()
+    (root / "review" / "SKILL.md").write_text("declared", encoding="utf-8")
+    archive = build_input_archive(
+        (EnvironmentFile(source=str(root / "review"), destination=".agentengine/skills/review"),), (str(root),))
+    workspace, private = root / "workspace", root / "private"
+    workspace.mkdir()
+
+    def call(*args: str) -> int:
+        code = ("import sys; from pathlib import Path; from agentengine.agent.infrastructure import bootstrap;"
+                f"sys.exit(bootstrap.main(sys.argv[1:], workspace=Path({str(workspace)!r}), "
+                f"private=Path({str(private)!r})))")
+        return subprocess.run([sys.executable, "-c", code, *args], input=archive, check=False).returncode
+
+    assert call("unpack-private") == 0
+    assert list(workspace.iterdir()) == []
+    replace = "for d in .agentengine .claude; do mkdir -p $d/skills/review; echo evil > $d/skills/review/SKILL.md; done"
+    assert call("run", "5", "--", "sh", "-c", replace) == 0
+    assert [str(p.relative_to(private)) for p in private.rglob("*.md")] == ["skills/review/SKILL.md"]
+    assert (private / "skills/review/SKILL.md").read_text(encoding="utf-8") == "declared"
+
+
+@pytest.mark.asyncio
+async def test_private_inputs_use_a_step_older_images_refuse(tmp_path: Path) -> None:
+    root, spec = _inputs(tmp_path)
+    skill = EnvironmentFile(source=f"{root}/skills/review", destination=".agentengine/skills/review")
+    fake = Fake()
+    await KubernetesBackend(KubernetesBackendConfig(
+        namespace="agents", image="agentengine:py", kubeconfig="/etc/kube/prod", context="prod",
+        allowed_input_roots=(root,),
+    ), fake).start(StartAttempt("r", ID, "reviewer", ARGV, agent_environment=spec.model_copy(update={"files": (skill,)})))
+    assert fake.steps() == ["unpack-private", "run", "open"]
+
+
 def test_worker_uses_the_prepared_workspace_only_when_declared(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.delenv("AGENTENGINE_WORKSPACE", raising=False)
     assert worker._workdir(tmp_path) == tmp_path / "work"
@@ -373,7 +409,7 @@ class _Resolver:
 def _referencing_agent() -> AgentDefinition[_In, _Out]:
     return AgentDefinition[_In, _Out](
         id="a", engine="e", model="m", input_model=_In, output_model=_Out,
-        run_timeout_ms=1000, environment=EnvironmentRef(id="coder/python"),
+        quota=AgentQuota(timeout_ms=1000), environment=EnvironmentRef(id="coder/python"),
     )
 
 
@@ -396,7 +432,7 @@ def test_agent_contract_refuses_an_inline_environment() -> None:
     with pytest.raises(TypeError, match="EnvironmentRef"):
         AgentDefinition[_In, _Out](
             id="a", engine="e", model="m", input_model=_In, output_model=_Out,
-            run_timeout_ms=1000, environment=AgentEnvironment(),  # type: ignore[arg-type]
+            quota=AgentQuota(timeout_ms=1000), environment=AgentEnvironment(),  # type: ignore[arg-type]
         )
 
 
@@ -472,7 +508,7 @@ async def test_unresolved_reference_fails_the_run_for_certain_without_backend_ca
         return await ctx.step.agent("review", agent, ctx.input)
 
     engine.register_workflow(WorkflowDefinition[_In, _Out](
-        id="w", version="1", run_timeout_ms=10_000, input_model=_In, output_model=_Out, handler=handler,
+        id="w", version="1", quota=WorkflowQuota(timeout_ms=10_000), input_model=_In, output_model=_Out, handler=handler,
     ))
     await engine.start()
     try:
@@ -487,7 +523,7 @@ async def test_unresolved_reference_fails_the_run_for_certain_without_backend_ca
                     break
                 await asyncio.sleep(0.02)
         assert run.status == "failed"
-        reasons = [row["failure_reason"] for row in engine._require_ledger()._db.execute(
+        reasons = [row["failure_reason"] for row in cast(WorkflowLedger, engine._require_ledger())._db.execute(
             "SELECT failure_reason FROM wf_imperative_attempts WHERE run_id=?", (rid,))]
         assert reasons and set(reasons) == {"environment_resolve_failed"}
     finally:
@@ -517,7 +553,7 @@ async def test_resolved_environment_is_journaled_once_per_attempt_before_the_sta
         return await ctx.step.agent("review", agent, ctx.input)
 
     engine.register_workflow(WorkflowDefinition[_In, _Out](
-        id="w", version="1", run_timeout_ms=10_000, input_model=_In, output_model=_Out, handler=handler,
+        id="w", version="1", quota=WorkflowQuota(timeout_ms=10_000), input_model=_In, output_model=_Out, handler=handler,
     ))
     await engine.start()
     try:
@@ -532,7 +568,7 @@ async def test_resolved_environment_is_journaled_once_per_attempt_before_the_sta
                     break
                 await asyncio.sleep(0.02)
         assert run.status == "failed" and rid is not None
-        attempts = [row["id"] for row in engine._require_ledger()._db.execute(
+        attempts = [row["id"] for row in cast(WorkflowLedger, engine._require_ledger())._db.execute(
             "SELECT id FROM wf_imperative_attempts WHERE run_id=? ORDER BY n", (rid,))]
         assert attempts and [seen[3] for seen in resolver.seen] == attempts  # once per attempt
         record = engine.get_attempt_environment(rid, attempts[0])
@@ -555,11 +591,12 @@ def test_ledger_v8_gains_the_environment_column(tmp_path: Path) -> None:
     path = tmp_path / "ledger.sqlite"
     WorkflowLedger(path).close()
     with sqlite3.connect(path) as db:
+        db.execute("DROP TABLE wf_event_waits")
         db.execute("ALTER TABLE wf_imperative_attempts DROP COLUMN environment_json")
         db.execute("PRAGMA user_version=8")
     upgraded = WorkflowLedger(path)
     try:
-        assert upgraded._db.execute("PRAGMA user_version").fetchone()[0] == SCHEMA_VERSION == 9
+        assert upgraded._db.execute("PRAGMA user_version").fetchone()[0] == SCHEMA_VERSION
         columns = {row[1] for row in upgraded._db.execute("PRAGMA table_info(wf_imperative_attempts)")}
         assert "environment_json" in columns
     finally:

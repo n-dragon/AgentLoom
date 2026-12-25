@@ -1,36 +1,18 @@
-"""Transactional, metadata-only SQLite observation outbox for imperative workflows.
+"""Observation outbox of imperative workflows: delivery over the `WorkflowStore` port,
+and its SQLite implementation (metadata-only triggers).
 
-Triggers append events in the same transaction as admission/run/step/attempt
+The store appends events in the same transaction as admission/run/step/attempt
 updates. Callback failure never changes workflow status; delivery is at least
 once, so consumers must deduplicate on seq.
 """
 from __future__ import annotations
 
 import sqlite3
-from dataclasses import dataclass
-from typing import Callable, Literal, cast
+from typing import Callable, cast
 
-from .persistence import WorkflowLedger, parse_identity, submission_scope
-
-ObservationType = Literal["admission", "run", "step", "attempt"]
-
-
-@dataclass(frozen=True, slots=True)
-class WorkflowObservation:
-    seq: int
-    at: str
-    type: ObservationType
-    workflow_id: str
-    submission_id: str
-    status: str
-    workflow_run_id: str | None = None
-    version: str | None = None
-    step_key: str | None = None
-    kind: str | None = None
-    agent_id: str | None = None
-    attempt_id: str | None = None
-    failure_reason: str | None = None
-
+from ..application.ports import WorkflowStore
+from ..domain.records import ObservationType, WorkflowObservation
+from .persistence import parse_identity, submission_scope
 
 WorkflowObserver = Callable[[WorkflowObservation], None]
 
@@ -59,35 +41,38 @@ CREATE TABLE IF NOT EXISTS wf_observations(
 """
 
 
-def configure_observation_outbox(ledger: WorkflowLedger, *, enabled: bool) -> None:
-    """Install/remove triggers atomically, with no unobserved backlog."""
-    db = ledger._db
-    with ledger._transaction():
-        for name, *_unused in _SOURCES:
-            db.execute(f"DROP TRIGGER IF EXISTS wf_observe_{name}_insert")
-            db.execute(f"DROP TRIGGER IF EXISTS wf_observe_{name}_update")
-        if not enabled:
-            if db.execute(
-                "SELECT 1 FROM sqlite_master WHERE name='wf_observations' AND type='table'"
-            ).fetchone() is not None:
-                db.execute("DELETE FROM wf_observations")
-            return
-        db.execute(_CREATE)
-        for name, source, kind, columns, reason, condition in _SOURCES:
-            insertion = (
-                "INSERT INTO wf_observations("
-                "at,type,run_id,submission_scope,submission_key,workflow_key,item_key,"
-                "attempt_id,status,failure_reason) "
-                f"VALUES({_NOW},'{kind}',{columns},NEW.status,{reason});"
-            )
-            db.execute(
-                f"CREATE TRIGGER wf_observe_{name}_insert AFTER INSERT ON {source} "
-                f"BEGIN {insertion} END"
-            )
-            db.execute(
-                f"CREATE TRIGGER wf_observe_{name}_update AFTER UPDATE ON {source} "
-                f"WHEN {condition} BEGIN {insertion} END"
-            )
+def configure_observation_outbox(ledger: WorkflowStore, *, enabled: bool) -> None:
+    """Start or stop recording observations, with no unobserved backlog."""
+    ledger.observe(enabled)
+
+
+def install_observation_triggers(db: sqlite3.Connection, *, enabled: bool) -> None:
+    """SQLite `WorkflowStore.observe`: call inside the ledger transaction."""
+    for name, *_unused in _SOURCES:
+        db.execute(f"DROP TRIGGER IF EXISTS wf_observe_{name}_insert")
+        db.execute(f"DROP TRIGGER IF EXISTS wf_observe_{name}_update")
+    if not enabled:
+        if db.execute(
+            "SELECT 1 FROM sqlite_master WHERE name='wf_observations' AND type='table'"
+        ).fetchone() is not None:
+            db.execute("DELETE FROM wf_observations")
+        return
+    db.execute(_CREATE)
+    for name, source, kind, columns, reason, condition in _SOURCES:
+        insertion = (
+            "INSERT INTO wf_observations("
+            "at,type,run_id,submission_scope,submission_key,workflow_key,item_key,"
+            "attempt_id,status,failure_reason) "
+            f"VALUES({_NOW},'{kind}',{columns},NEW.status,{reason});"
+        )
+        db.execute(
+            f"CREATE TRIGGER wf_observe_{name}_insert AFTER INSERT ON {source} "
+            f"BEGIN {insertion} END"
+        )
+        db.execute(
+            f"CREATE TRIGGER wf_observe_{name}_update AFTER UPDATE ON {source} "
+            f"WHEN {condition} BEGIN {insertion} END"
+        )
 
 
 def _decode_observation(row: sqlite3.Row) -> WorkflowObservation | None:
@@ -128,17 +113,14 @@ def _decode_observation(row: sqlite3.Row) -> WorkflowObservation | None:
     )
 
 
-def deliver_observations(
-    ledger: WorkflowLedger, observer: WorkflowObserver, *, limit: int = 1000,
-) -> int:
-    """Deliver oldest events; ack only successes, retry failed callbacks next tick."""
-    if type(limit) is not int or not 1 <= limit <= 10_000:
-        raise ValueError("workflow_observation_limit_invalid")
-    db = ledger._db
+def read_observations(
+    db: sqlite3.Connection, limit: int,
+) -> tuple[tuple[int, WorkflowObservation | None], ...]:
+    """SQLite `WorkflowStore.observations`."""
     if db.execute(
         "SELECT 1 FROM sqlite_master WHERE name='wf_observations' AND type='table'"
     ).fetchone() is None:
-        return 0
+        return ()
     rows = db.execute(
         """SELECT o.*, r.submission_scope AS run_scope,
              r.submission_key AS run_submission_key,
@@ -152,14 +134,22 @@ def deliver_observations(
              o.type IN ('step','attempt') AND s.run_id=o.run_id AND s.step_key=o.item_key
            ORDER BY o.seq LIMIT ?""", (limit,),
     ).fetchall()
+    return tuple((cast(int, row["seq"]), _decode_observation(row)) for row in rows)
+
+
+def deliver_observations(
+    ledger: WorkflowStore, observer: WorkflowObserver, *, limit: int = 1000,
+) -> int:
+    """Deliver oldest events; ack only successes, retry failed callbacks next tick."""
+    if type(limit) is not int or not 1 <= limit <= 10_000:
+        raise ValueError("workflow_observation_limit_invalid")
     delivered = 0
-    for row in rows:
-        event = _decode_observation(row)
+    for seq, event in ledger.observations(limit):
         if event is not None:
             try:
                 observer(event)
             except Exception:
                 break  # Don't fail a workflow or acknowledge an undelivered event.
-        db.execute("DELETE FROM wf_observations WHERE seq=?", (row["seq"],))
+        ledger.acknowledge(seq)
         delivered += 1
     return delivered

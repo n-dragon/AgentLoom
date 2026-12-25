@@ -1,0 +1,55 @@
+# Access of the orchestrator (the host program running `KubernetesBackend`) to the
+# namespace where agent attempts run. Replace `agents` by your namespace, then:
+#
+#   kubectl create namespace agents
+#   kubectl apply -f orchestrator-access.yaml
+#
+# The Role is the one the CI runs the real Kubernetes tests with: it is sufficient
+# for every call of the backend (Pod and Secret of an attempt, exec for the input
+# copy, the preparation commands and the result read).
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: agentengine-orchestrator
+  namespace: agents
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: agentengine-orchestrator
+  namespace: agents
+rules:
+  - apiGroups: [""]
+    resources: ["pods"]
+    verbs: ["create", "get", "list", "delete"]
+  - apiGroups: [""]
+    resources: ["pods/exec"]
+    verbs: ["create", "get"]
+  - apiGroups: [""]
+    resources: ["secrets"]
+    verbs: ["create", "get", "patch", "delete"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: agentengine-orchestrator
+  namespace: agents
+subjects:
+  - kind: ServiceAccount
+    name: agentengine-orchestrator
+    namespace: agents
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: agentengine-orchestrator
+---
+# Upper bound on simultaneous attempts: a Pod refused by the quota is a certain
+# failure (`backend_start_refused`), retried within the step's attempts.
+apiVersion: v1
+kind: ResourceQuota
+metadata:
+  name: attempts
+  namespace: agents
+spec:
+  hard:
+    pods: "20"

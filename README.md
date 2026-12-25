@@ -15,7 +15,7 @@ python -m pip install 'git+https://github.com/n-dragon/AgentLoom'
 ## Exemple
 
 ```python
-from agentengine import StrictModel, WorkflowContext, WorkflowDefinition
+from agentengine import StrictModel, WorkflowContext, WorkflowDefinition, WorkflowQuota
 
 class Input(StrictModel):
     name: str
@@ -29,7 +29,7 @@ async def greet(ctx: WorkflowContext[Input]) -> Output:
     return await ctx.step.code("greeting", ctx.input, make, output_model=Output)
 
 workflow = WorkflowDefinition[Input, Output](
-    id="hello", version="1", run_timeout_ms=60_000,
+    id="hello", version="1", quota=WorkflowQuota(timeout_ms=60_000),
     input_model=Input, output_model=Output, handler=greet,
 )
 ```
@@ -63,12 +63,6 @@ engine = WorkflowAgentEngine(config, backend, secrets, environment_resolver=cata
 
 | Source | Rôle |
 | --- | --- |
-| [`agent/domain/contracts.py`](agentengine/agent/domain/contracts.py), [`workflow/domain/contracts.py`](agentengine/workflow/domain/contracts.py) | Contrats publics : agents, workflows, contexte d'étape |
-| [`engine.py`](agentengine/engine.py) | Ordonnanceur, admission, délais, annulation |
-| [`workflow/application/runtime.py`](agentengine/workflow/application/runtime.py) | Journal durable et rejeu |
-| [`workflow/infrastructure/persistence.py`](agentengine/workflow/infrastructure/persistence.py) | Stockage SQLite transactionnel |
-| [`agent/infrastructure/engines.py`](agentengine/agent/infrastructure/engines.py) | Moteurs Claude Code, Codex, Cursor, OpenCode, ACP |
-| [`agent/infrastructure/backends.py`](agentengine/agent/infrastructure/backends.py) | Isolation Podman et Kubernetes |
 
 Les invariants sont décrits dans [`specs/README.md`](specs/README.md).
 

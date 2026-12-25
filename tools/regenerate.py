@@ -24,9 +24,8 @@ _BLOCK = re.compile(
     re.escape(END) + r"$", re.MULTILINE | re.DOTALL,
 )
 _FORMAT = "AgentEngine-source-v1"
-# Fichiers suivis par Git mais hors manifeste : réécrits automatiquement (AgentEngineManager merge seul ses PR
-# d'écosystème), ils ne doivent pas rendre le manifeste obsolète ; ils ne sont donc pas régénérés non plus.
-UNMANAGED = frozenset({"docs/ecosysteme.md"})
+# Fichiers suivis par Git mais hors manifeste : réécrits automatiquement, ils ne doivent pas rendre le manifeste obsolète ; ils ne sont donc pas régénérés non plus.
+UNMANAGED = frozenset({"docs/ecosysteme.md", "docs/concurrents.md"})
 
 
 class ManifestError(ValueError):

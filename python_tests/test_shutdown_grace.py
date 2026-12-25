@@ -6,7 +6,7 @@ from pathlib import Path
 
 import pytest
 
-from agentengine import StrictModel, WorkflowContext, WorkflowDefinition
+from agentengine import StrictModel, WorkflowContext, WorkflowDefinition, WorkflowQuota
 from agentengine.agent.infrastructure.backends import AttemptStatus, BackendResult, ExecutionInstance, StartAttempt
 from agentengine.engine import EngineRuntimeConfig, WorkflowAgentEngine
 from agentengine.workflow.infrastructure.reports import build_workflow_runs_report
@@ -42,7 +42,7 @@ def create_engine(path: Path, handler: object, grace: float) -> WorkflowAgentEng
         NeverBackend(),
     )
     engine.register_workflow(WorkflowDefinition[Request, Response](
-        id="w", version="1", run_timeout_ms=10_000,
+        id="w", version="1", quota=WorkflowQuota(timeout_ms=10_000),
         input_model=Request, output_model=Response,
         handler=cast(Callable[[WorkflowContext[Request]], Awaitable[Response]], handler),
     ))

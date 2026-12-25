@@ -8,7 +8,7 @@ from pathlib import Path
 
 from agentengine import (
     EngineRuntimeConfig, PodmanBackend, StrictModel, WorkflowAgentEngine,
-    WorkflowContext, WorkflowDefinition,
+    WorkflowContext, WorkflowDefinition, WorkflowQuota,
 )
 from agentengine.agent.infrastructure.mounts import PodmanBackendConfig, PodmanConnection
 
@@ -35,7 +35,7 @@ def create_engine() -> WorkflowAgentEngine:
         EngineRuntimeConfig(storage_path=Path(__file__).with_suffix(".sqlite")), backend,
     )
     engine.register_workflow(WorkflowDefinition[HelloInput, HelloOutput](
-        id="hello", version="1", run_timeout_ms=60_000,
+        id="hello", version="1", quota=WorkflowQuota(timeout_ms=60_000),
         input_model=HelloInput, output_model=HelloOutput, handler=hello,
     ))
     return engine

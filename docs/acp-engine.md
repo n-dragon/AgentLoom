@@ -5,7 +5,7 @@ Le moteur ACP pilote tout agent qui parle l'[Agent Client Protocol](https://agen
 ## Configuration typée
 
 ```python
-from agentengine import AcpEngine, AcpEngineConfig, AgentDefinition, ModelDefinition, SecretRef
+from agentengine import AcpEngine, AcpEngineConfig, AgentDefinition, AgentQuota, ModelDefinition, SecretRef
 
 engine = AcpEngine(AcpEngineConfig(
     id="opencode-acp",
@@ -16,7 +16,7 @@ engine = AcpEngine(AcpEngineConfig(
 model = ModelDefinition(id="acp-default", provider="acp", options={"model": "default"})
 agent = AgentDefinition[Request, Result](
     id="reviewer", engine="opencode-acp", model="acp-default",
-    input_model=Request, output_model=Result, run_timeout_ms=600_000,
+    input_model=Request, output_model=Result, quota=AgentQuota(timeout_ms=600_000),
     allowed_secrets=(SecretRef(id="ANTHROPIC_API_KEY"),),
     engine_options={"permissionPolicy": "allow"},
 )

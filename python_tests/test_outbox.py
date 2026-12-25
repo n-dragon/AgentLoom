@@ -6,9 +6,7 @@ from pathlib import Path
 
 import pytest
 
-from agentengine.workflow.infrastructure.outbox import (
-    WorkflowObservation, configure_observation_outbox, deliver_observations,
-)
+from agentengine import WorkflowObservation, configure_observation_outbox, deliver_observations
 from agentengine.workflow.infrastructure.persistence import AdmittableWorkflow, WorkflowLedger
 
 

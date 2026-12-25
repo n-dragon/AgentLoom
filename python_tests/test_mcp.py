@@ -10,6 +10,7 @@ import pytest
 from pydantic import ValidationError
 
 from agentengine import (
+    AgentQuota,
     AcpEngine, AcpEngineConfig, AgentDefinition, CLIEngine, EngineConfig, EngineContext, EngineRuntimeConfig,
     HostCatalog, McpResolver, McpServerRef, ModelDefinition, ResolvedMcpServer, SecretRef, StrictModel,
     WorkflowAgentEngine,
@@ -70,7 +71,7 @@ class _Secrets:
 
 def _agent(*servers: str, secrets: tuple[str, ...] = ("GITHUB_TOKEN",)) -> AgentDefinition[_In, _Out]:
     return AgentDefinition[_In, _Out](
-        id="a", engine="e", model="m", input_model=_In, output_model=_Out, run_timeout_ms=1000,
+        id="a", engine="e", model="m", input_model=_In, output_model=_Out, quota=AgentQuota(timeout_ms=1000),
         mcp_servers=tuple(McpServerRef(id=name) for name in servers),
         allowed_secrets=tuple(SecretRef(id=name) for name in secrets),
     )
@@ -95,7 +96,7 @@ def test_mcp_names_and_servers_are_validated() -> None:
     with pytest.raises(ValueError, match="unique"):
         _agent("github", "github")
     with pytest.raises(TypeError):
-        AgentDefinition[_In, _Out](id="a", engine="e", input_model=_In, output_model=_Out, run_timeout_ms=1,
+        AgentDefinition[_In, _Out](id="a", engine="e", input_model=_In, output_model=_Out, quota=AgentQuota(timeout_ms=1),
                                    mcp_servers=("github",))  # type: ignore[arg-type]
     for bad in ({"command": ""}, {"command": "x\0"}, {"command": "x", "secrets": ("A", "A")},
                 {"command": "x", "secrets": ("not-env",)}):
@@ -111,6 +112,8 @@ async def test_resolved_servers_reach_the_engine_with_their_secrets_in_the_attem
     _, backend = await _run(engine, _agent("github"))
     assert engine.contexts[0].mcp_servers == {"github": GITHUB}
     assert backend.started[0].environment == {"GITHUB_TOKEN": "value-of-GITHUB_TOKEN"}
+    # Inject worker secrets from agent allowed_secrets (engine secret_env as pool): GITHUB_TOKEN is outside the engine's (empty) pool but needed by the agent's MCP server.
+    assert engine.contexts[0].secret_env == ()
 
 
 @pytest.mark.asyncio

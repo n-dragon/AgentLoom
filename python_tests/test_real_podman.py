@@ -9,11 +9,14 @@ from pathlib import Path
 import pytest
 
 from agentengine import (
+    AgentQuota, WorkflowQuota,
     DurableSteps,
     AgentDefinition, CLIEngine, EngineConfig, EngineRuntimeConfig, ModelDefinition,
     PodmanBackend, SecretRef, StrictModel, WorkflowAgentEngine, WorkflowContext,
     WorkflowDefinition,
 )
+from agentengine.agent.application.ports import StartAttempt
+from agentengine.agent.infrastructure.engines import WorkerRequest
 from agentengine.agent.infrastructure.mounts import PodmanBackendConfig, PodmanConnection
 
 
@@ -88,7 +91,7 @@ async def test_real_podman_isolated_python_agent_step(tmp_path: Path) -> None:
     ))
     reviewer = AgentDefinition[Input, Review](
         id="reviewer", engine="codex", model="fixture-model",
-        input_model=Input, output_model=Review, run_timeout_ms=30_000,
+        input_model=Input, output_model=Review, quota=AgentQuota(timeout_ms=30_000),
         allowed_secrets=(SecretRef(id="CODEX_API_KEY"),),
     )
     engine.register_agent(reviewer)
@@ -98,7 +101,7 @@ async def test_real_podman_isolated_python_agent_step(tmp_path: Path) -> None:
         return Output(accepted=answer.approved)
 
     engine.register_workflow(WorkflowDefinition[Input, Output](
-        id="real-podman", version="1", run_timeout_ms=30_000,
+        id="real-podman", version="1", quota=WorkflowQuota(timeout_ms=30_000),
         input_model=Input, output_model=Output, handler=handler,
     ))
     await engine.start()
@@ -160,7 +163,7 @@ async def test_real_podman_agent_environment_without_bind_mount(tmp_path: Path) 
     ))
     reviewer = AgentDefinition[Input, Review](
         id="reviewer", engine="codex", model="fixture-model",
-        input_model=Input, output_model=Review, run_timeout_ms=60_000,
+        input_model=Input, output_model=Review, quota=AgentQuota(timeout_ms=60_000),
         allowed_secrets=(SecretRef(id="CODEX_API_KEY"),),
         environment=EnvironmentRef(id="review"),
     )
@@ -170,7 +173,7 @@ async def test_real_podman_agent_environment_without_bind_mount(tmp_path: Path) 
         return Output(accepted=(await ctx.step.agent("review", reviewer, ctx.input)).approved)
 
     engine.register_workflow(WorkflowDefinition[Input, Output](
-        id="real-podman-environment", version="1", run_timeout_ms=60_000,
+        id="real-podman-environment", version="1", quota=WorkflowQuota(timeout_ms=60_000),
         input_model=Input, output_model=Output, handler=handler,
     ))
     await engine.start()
@@ -190,3 +193,39 @@ async def test_real_podman_agent_environment_without_bind_mount(tmp_path: Path) 
                 await asyncio.sleep(0.05)
     finally:
         await engine.stop()
+
+
+@pytest.mark.asyncio
+@pytest.mark.skipif(
+    os.environ.get("AGENT_ENGINE_PY_PODMAN") != "1",
+    reason="Requires opt-in real Podman fixture image",
+)
+async def test_real_podman_request_refused_by_the_worker_leaves_a_readable_result() -> None:
+    """Request of another version: the worker exits 1, and its code 31 is still read from the stopped container."""
+    import json
+    import uuid
+
+    _require_local_fixture()
+    backend = PodmanBackend(PodmanBackendConfig(connection=PodmanConnection(mode="local"), image=IMAGE))
+    attempt_id = str(uuid.uuid4())
+    valid = WorkerRequest(
+        provider="codex", executable="codex", expected_version="fixture-1.0", model="fixture/model",
+        run_id="run-refused", attempt_id=attempt_id, secret_env=("CODEX_API_KEY",),
+        input_payload={}, output_json_schema={"type": "object"},
+    )
+    # A valid request plus one unknown field only: the refusal comes from that field.
+    request = json.dumps({**json.loads(valid.model_dump_json()), "field_of_a_newer_host": True})
+    await backend.start(StartAttempt(
+        run_id="run-refused", attempt_id=attempt_id, agent_id="reviewer",
+        argv=("python", "-m", "agentengine.agent.infrastructure.worker", request),
+    ))
+    try:
+        async with asyncio.timeout(25):
+            while (await backend.get_status(attempt_id)).status not in ("completed", "failed"):
+                await asyncio.sleep(0.05)
+        assert (await backend.get_status(attempt_id)).status == "failed"
+        result = await backend.get_result(attempt_id)
+        assert result is not None
+        assert (result.run_id, result.payload, result.technical_exit_code) == ("run-refused", None, 31)
+    finally:
+        await backend.cleanup(attempt_id)

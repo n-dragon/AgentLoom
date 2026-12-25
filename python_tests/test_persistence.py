@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import json
 import sqlite3
+import threading
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import pytest
@@ -129,7 +131,7 @@ def test_missing_identity_is_not_a_pending_submission(tmp_path: Path) -> None:
         )
         with pytest.raises(LedgerError, match="workflow_admission_missing_initial"):
             ledger.resolve(unknown, _definition())
-        with pytest.raises(LedgerError, match="workflow_submission_store_corrupt"):
+        with pytest.raises(LedgerError, match="submission_conflict"):
             ledger.record_submission("A", 2, submission_id="e")
 
 
@@ -227,6 +229,28 @@ def test_open_database_from_second_connection_preserves_atomic_admission(tmp_pat
             assert second.resolve(candidate, _definition()) == admitted
             assert second.get_submission("A", "e").admission.workflow_run_id == admitted.workflow_run_id  # type: ignore[union-attr]
             assert second._db.execute("SELECT COUNT(*) FROM wf_runs").fetchone()[0] == 1
+
+
+def test_concurrent_submissions_with_one_id_create_one_run(tmp_path: Path) -> None:
+    # Soumission idempotente : même id et même entrée rendent la soumission existante: two writers race on the same id; BEGIN IMMEDIATE serializes them.
+    path = tmp_path / "ledger.sqlite"
+    with WorkflowLedger(path):
+        pass  # schema created once, before the race
+    start = threading.Barrier(2)
+
+    def submit() -> str:
+        with WorkflowLedger(path) as ledger:
+            start.wait(timeout=10)  # a failed sibling breaks the barrier instead of hanging
+            ledger.record_submission("A", {"x": 1}, submission_id="e")
+            candidates = ledger.due()
+            return ledger.resolve(candidates[0], _definition()).workflow_run_id or "" if candidates else ""
+
+    with ThreadPoolExecutor(2) as pool:
+        run_ids = {future.result() for future in [pool.submit(submit), pool.submit(submit)]} - {""}
+    with WorkflowLedger(path) as ledger:
+        assert ledger._db.execute("SELECT COUNT(*) FROM wf_submissions").fetchone()[0] == 1
+        assert ledger._db.execute("SELECT COUNT(*) FROM wf_runs").fetchone()[0] == 1
+        assert run_ids == {ledger.get_submission("A", "e").admission.workflow_run_id}  # type: ignore[union-attr]
 
 
 def test_initial_database_is_marked_and_uses_durable_pragmas(tmp_path: Path) -> None:

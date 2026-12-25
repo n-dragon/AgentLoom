@@ -8,9 +8,9 @@ from pathlib import Path
 
 import pytest
 
-from agentengine import StrictModel, WorkflowContext, WorkflowDefinition
+from agentengine import StrictModel, WorkflowContext, WorkflowDefinition, WorkflowQuota
 from agentengine.workflow.infrastructure.persistence import AdmittableWorkflow, WorkflowLedger
-from agentengine.workflow.infrastructure.retention import PurgeCounts, WorkflowRetentionStore
+from agentengine import PurgeCounts, WorkflowRetentionStore
 from agentengine.workflow.application.runtime import execute_workflow_run
 
 
@@ -33,7 +33,7 @@ async def _complete(ledger: WorkflowLedger, *, key: str = "e") -> str:
         return await ctx.step.code("twice", ctx.input, twice, output_model=Out)
 
     wf = WorkflowDefinition[In, Out](
-        id="wf", version="1", run_timeout_ms=60_000,
+        id="wf", version="1", quota=WorkflowQuota(timeout_ms=60_000),
         input_model=In, output_model=Out, handler=handler,
     )
     outcome = await execute_workflow_run(ledger, admission.workflow_run_id, wf)

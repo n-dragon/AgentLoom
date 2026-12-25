@@ -6,6 +6,7 @@ from typing import cast
 
 import pytest
 
+from agentengine import AgentQuota, WorkflowQuota
 from agentengine import AgentDefinition, StrictModel, WorkflowContext, WorkflowDefinition
 from agentengine.agent.infrastructure.backends import AttemptStatus, BackendResult, ExecutionInstance, StartAttempt
 from agentengine.engine import EngineRuntimeConfig, WorkflowAgentEngine
@@ -136,7 +137,7 @@ async def test_telemetry_failure_cannot_reverse_committed_business_step(tmp_path
     stub = AgentStub()
     stub.observation_failure = True
     definition = AgentDefinition[Input, Output](
-        id="agent", engine="fake", run_timeout_ms=30_000,
+        id="agent", engine="fake", quota=AgentQuota(timeout_ms=30_000),
         input_model=Input, output_model=Output,
     )
 
@@ -144,7 +145,7 @@ async def test_telemetry_failure_cannot_reverse_committed_business_step(tmp_path
         return await ctx.step.agent("remote", definition, ctx.input)
 
     workflow = WorkflowDefinition[Input, Output](
-        id="w", version="1", run_timeout_ms=60_000,
+        id="w", version="1", quota=WorkflowQuota(timeout_ms=60_000),
         input_model=Input, output_model=Output, handler=handler,
     )
     with WorkflowLedger(tmp_path / "state.sqlite") as ledger:
@@ -166,7 +167,7 @@ async def test_crash_window_after_commit_is_reconciled_without_duplicate_launch(
     stub = AgentStub()
     stub.cleanup_failure = True
     definition = AgentDefinition[Input, Output](
-        id="agent", engine="fake", run_timeout_ms=30_000,
+        id="agent", engine="fake", quota=AgentQuota(timeout_ms=30_000),
         input_model=Input, output_model=Output,
     )
 
@@ -174,7 +175,7 @@ async def test_crash_window_after_commit_is_reconciled_without_duplicate_launch(
         return await ctx.step.agent("remote", definition, ctx.input)
 
     workflow = WorkflowDefinition[Input, Output](
-        id="w", version="1", run_timeout_ms=60_000,
+        id="w", version="1", quota=WorkflowQuota(timeout_ms=60_000),
         input_model=Input, output_model=Output, handler=handler,
     )
     with WorkflowLedger(path) as ledger:
@@ -198,14 +199,14 @@ async def test_crash_window_after_commit_is_reconciled_without_duplicate_launch(
     await engine.start()
     try:
         assert backend.cleaned == stub.attempt_ids
-        row = engine._require_ledger()._db.execute(
+        row = cast(WorkflowLedger, engine._require_ledger())._db.execute(
             "SELECT cleaned_at FROM wf_imperative_attempts WHERE run_id=?", (rid,),
         ).fetchone()
         assert row["cleaned_at"] is None
         backend.fail = False
         await engine.tick()
         assert backend.cleaned == stub.attempt_ids * 2
-        row = engine._require_ledger()._db.execute(
+        row = cast(WorkflowLedger, engine._require_ledger())._db.execute(
             "SELECT status,cleaned_at FROM wf_imperative_attempts WHERE run_id=?", (rid,),
         ).fetchone()
         assert row["status"] == "committed" and row["cleaned_at"] is not None

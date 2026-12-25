@@ -1,7 +1,7 @@
 """Incremental Python port of the durable imperative workflow journal (Workflow TypeScript impératif et étapes durables).
 
-Supports code/agent/now/sleep steps, awaited sub-workflows (Composition de workflows — contrats input/output et sous-workflows durables), pinned
-versions, fan-out, durable replay, and a global physical-attempt semaphore
+Supports code/agent/now/sleep steps, awaited sub-workflows (Composition de workflows — contrats input/output et sous-workflows durables), event waits
+(Demande d'action humaine à l'initiative du workflow OU de l'agent, puis reprise durable) that release the run's slot, pinned versions, fan-out, durable replay, and a global physical-attempt semaphore
 supplied by the orchestrator.
 There is NO exactly-once guarantee for effects preceding a journal commit.
 The journal is a port (`RunJournal`): this module holds the replay rules,
@@ -14,24 +14,34 @@ import asyncio
 import json
 import time
 from dataclasses import dataclass
-from typing import Awaitable, Callable, Iterator, TypeVar
+from functools import wraps
+from typing import (
+    Any, Awaitable, Callable, Concatenate, Coroutine, Iterator, ParamSpec, Protocol, Sequence, TypeVar,
+)
 from contextlib import contextmanager
 
-from pydantic import BaseModel, ValidationError
+from pydantic import BaseModel, PydanticUserError, ValidationError
 
 from ...agent.domain.contracts import AgentDefinition, AttemptDiagnostic
 from ...agent.domain.environment import AgentEnvironment
 from ..domain.canonical import canonical_json
-from ..domain.contracts import WorkflowContext, WorkflowDefinition
-from .ports import JournalRefused, RunJournal, StepRecord, WorkflowStore
+from ..domain.contracts import (
+    EventT, Received, TimedOut, WorkflowContext, WorkflowDefinition, WorkflowQuota,
+)
+from .event_waits import MAX_EVENT_BYTES, EventWaits, PendingEventWait
+from .ports import JournalRefused, RunJournal, SteeringJournal, StepRecord, WorkflowStore
 from ...agent.application.boundary import ContractViolation
 from ...agent.application.execution import NOT_STARTED_REASONS, AgentExecutionError, IsolatedAgentRunner
-from ...agent.domain.observations import AttemptObservations
+from ...agent.domain.observations import (
+    DEFAULT_PRIOR_TOOL_CALLS, AttemptObservations, PriorAttemptOutcomes, stored_observations,
+)
 
 InputT = TypeVar("InputT", bound=BaseModel)
 OutputT = TypeVar("OutputT", bound=BaseModel)
 CodeInputT = TypeVar("CodeInputT", bound=BaseModel)
 CodeOutputT = TypeVar("CodeOutputT", bound=BaseModel)
+P = ParamSpec("P")
+T = TypeVar("T")
 
 _FATAL = frozenset((
     "replay_divergence", "step_key_duplicate", "step_key_invalid",
@@ -43,8 +53,48 @@ _TERMINAL = frozenset(("completed", "failed", "cancelled", "timed_out", "indeter
 # grow the journal without limit. Child step keys are "<parent key>/<child key>".
 MAX_WORKFLOW_DEPTH = 4
 _SCOPE = "/"
+# How long a handler may run between two steps, as in the replay frontier: past it, a run
+# whose only open steps are event waits is suspended.
+_STEP_GAP_S = 1.0
+# `StepError` reason of a suspended run: not an outcome, the run resumes by replay.
+RUN_WAITING = "workflow_run_waiting"
 # Interruptions of the whole run, never journaled as a sub-workflow outcome.
 _INTERRUPTED = frozenset(("workflow_run_interrupted", "workflow_deadline_exceeded"))
+
+
+class _AttemptRow(Protocol):
+    @property
+    def id(self) -> str: ...
+    @property
+    def status(self) -> str: ...
+    @property
+    def observations_json(self) -> str | None: ...
+
+
+def prior_attempt_outcomes(
+    attempts: Sequence[_AttemptRow], attempt_id: str, *, max_calls: int = DEFAULT_PRIOR_TOOL_CALLS,
+) -> PriorAttemptOutcomes | None:
+    """What attempt `attempt_id` inherits from its step (Conserver dans le journal les appels d'outils terminés d'une tentative d'agent interrompue, exposés à la reprise): the tool calls of the last
+    earlier attempt that started and failed, read from its journaled observations.
+
+    Derived from the durable journal only, so a host restart or a replay reads the same
+    value the attempt was started with (for the same `max_calls`). An attempt refused
+    before any start journals no observations and is skipped; None when nothing was
+    inherited (first attempt).
+    """
+    earlier: list[_AttemptRow] = []
+    for attempt in attempts:
+        if attempt.id == attempt_id:
+            break
+        earlier.append(attempt)
+    else:
+        return None
+    for attempt in reversed(earlier):
+        if attempt.status == "failed" and attempt.observations_json is not None:
+            return PriorAttemptOutcomes.from_observations(
+                attempt.id, stored_observations(attempt.observations_json), max_calls=max_calls,
+            )
+    return None
 
 
 class StepError(RuntimeError):
@@ -102,6 +152,17 @@ def _encode_model(value: BaseModel) -> str:
         raise StepError("contract_invalid") from None
 
 
+def _busy(
+    step: Callable[Concatenate[DurableSteps, P], Coroutine[Any, Any, T]],
+) -> Callable[Concatenate[DurableSteps, P], Coroutine[Any, Any, T]]:
+    """The step works, or holds a timer: its run is not suspended meanwhile."""
+    @wraps(step)
+    async def tracked(self: DurableSteps, /, *args: P.args, **kwargs: P.kwargs) -> T:
+        with self._working():
+            return await step(self, *args, **kwargs)
+    return tracked
+
+
 class DurableSteps:
     """A concurrent StepPort with a replay frontier, bound to one pinned run.
 
@@ -111,8 +172,10 @@ class DurableSteps:
 
     def __init__(self, ledger: WorkflowStore, run_id: str,
                  agent_runner: IsolatedAgentRunner | None = None,
-                 capacity: asyncio.Semaphore | None = None, *, submission_id: str = ""):
+                 capacity: asyncio.Semaphore | None = None, *, submission_id: str = "",
+                 quota: WorkflowQuota | None = None, event_waits: EventWaits | None = None):
         self._journal: RunJournal = ledger.journal(run_id)
+        self._quota = quota
         self._run_id = run_id
         self._agent_runner = agent_runner
         self._previous = self._journal.step_keys()
@@ -122,12 +185,79 @@ class DurableSteps:
         self._frontier = asyncio.Condition()
         self.fatal: str | None = None
         self.submission_id = submission_id
+        self._event_waits = event_waits if event_waits is not None else EventWaits(ledger)
+        # Suspension: steps at work, event waits blocked on their wake-up.
+        self._working_steps = 0
+        self._blocked: list[asyncio.Event] = []
+        self._suspend_timer: asyncio.TimerHandle | None = None
+        self._handler_task: asyncio.Task[object] | None = None
+        self.suspended = False
+
+    @contextmanager
+    def _working(self) -> Iterator[None]:
+        self._working_steps += 1
+        self._rearm()
+        try:
+            yield
+        finally:
+            self._working_steps -= 1
+            self._rearm()
+
+    @contextmanager
+    def _blocked_on(self, wake: asyncio.Event) -> Iterator[None]:
+        """Inside `_working`: the step only waits for an event."""
+        self._working_steps -= 1
+        self._blocked.append(wake)
+        self._rearm()
+        try:
+            yield
+        finally:
+            self._blocked.remove(wake)
+            self._working_steps += 1
+            self._rearm()
+
+    def _rearm(self) -> None:
+        if self._suspend_timer is not None:
+            self._suspend_timer.cancel()
+            self._suspend_timer = None
+        if (self._handler_task is not None and self.fatal is None
+                and self._working_steps == 0 and self._blocked):
+            self._suspend_timer = asyncio.get_running_loop().call_later(_STEP_GAP_S, self._suspend)
+
+    def _suspend(self) -> None:
+        """Only event waits are left: the run becomes `waiting` and its handler stops."""
+        if self._handler_task is None or any(wake.is_set() for wake in self._blocked):
+            return  # A settled wait is about to resume the handler.
+        try:
+            self._journal.suspend()
+        except JournalRefused:
+            return  # Cancelled or past its deadline: the engine ends the run.
+        except Exception:
+            self._rearm()  # Transient storage error: the run keeps its slot meanwhile.
+            return
+        self.suspended = True
+        self.fatal = RUN_WAITING  # A handler that ignores its cancellation starts nothing.
+        self._handler_task.cancel()
+
+    def _bind(self, task: asyncio.Task[object] | None) -> None:
+        """The task to stop on suspension; without one the run is never suspended."""
+        self._handler_task = task
+
+    def _close(self) -> None:
+        """The handler is over: release the waits of the branches it left behind."""
+        self._handler_task = None
+        if self.fatal is None:
+            self.fatal = "workflow_run_interrupted"
+        self._rearm()
+        for wake in self._blocked:
+            wake.set()
 
     def _abort(self, reason: str, key: str | None = None) -> StepError:
         if reason in _FATAL and self.fatal is None:
             self.fatal = reason
         return StepError(reason, key)
 
+    @_busy
     async def _check(self, key: str, kind: str, digest: str) -> StepRecord | None:
         if not isinstance(key, str) or not key.strip() or len(key) > 256:
             raise self._abort("step_key_invalid", key)
@@ -194,6 +324,7 @@ class DurableSteps:
     def _resume_running(self, key: str, *, idempotent: bool, budget: int) -> None:
         self._journal.resume_running(key, idempotent=idempotent, budget=budget)
 
+    @_busy
     async def code(
         self,
         key: str,
@@ -278,6 +409,7 @@ class DurableSteps:
             pass
         raise self._abort("replay_divergence", key)
 
+    @_busy
     async def sleep(self, key: str, ms: int) -> None:
         if not isinstance(ms, int) or isinstance(ms, bool) or ms < 0 or ms > 2_147_483_647:
             raise self._abort("contract_invalid", key)
@@ -297,6 +429,71 @@ class DurableSteps:
         await asyncio.sleep(seconds)
         self._commit(key, "null")
 
+    @_busy
+    async def wait_for_event(
+        self, key: str, *, event_model: type[EventT], timeout_ms: int,
+        request: BaseModel | None = None,
+    ) -> Received[EventT] | TimedOut:
+        invalid = "replay_divergence" if key in self._previous else "contract_invalid"
+        if type(timeout_ms) is not int or not 1 <= timeout_ms <= 2_147_483_647:
+            raise self._abort(invalid, key)
+        if not isinstance(event_model, type) or not issubclass(event_model, BaseModel):
+            raise self._abort(invalid, key)
+        if request is not None and not isinstance(request, BaseModel):
+            raise self._abort(invalid, key)
+        try:
+            shown = None if request is None else request.model_dump(mode="json", warnings="error")
+            if len(canonical_json(shown)[0].encode("utf-8")) > MAX_EVENT_BYTES:
+                raise ValueError("workflow_wait_request_oversized")
+            digest = canonical_json({
+                "timeout_ms": timeout_ms, "request": shown,
+                "model": event_model.model_json_schema(mode="validation"),
+            })[1]
+        except (TypeError, ValueError, PydanticUserError):
+            raise self._abort(invalid, key) from None
+
+        row = await self._check(key, "wait_for_event", digest)
+        if row is None:
+            with _journaled(self._abort, key):
+                wait = self._journal.begin_event_wait(
+                    key, seq=self._position - 1, digest=digest, timeout_ms=timeout_ms,
+                )
+        else:
+            saved = self._journal.event_wait(key)
+            if saved is None or row.status not in ("waiting", "completed"):
+                raise self._abort("replay_divergence", key)
+            wait = saved
+        wake = asyncio.Event()
+        if not wait.resolved:
+            self._event_waits.register(
+                PendingEventWait(self._run_id, key, wait.wait_id, wait.deadline_ms, shown), event_model, wake,
+            )
+        while True:
+            # Arm before reading the durable outcome: a lost notification is harmless.
+            wake.clear()
+            state = self._journal.settle_event_wait(key, wait.wait_id)
+            if state == "received":
+                stored = self._journal.step(key)
+                try:
+                    return Received(_decode_model(event_model, stored.output_json if stored else None))
+                except StepError:
+                    raise self._abort("replay_divergence", key) from None
+            if state == "timed_out":
+                return TimedOut()
+            if state == "terminal":
+                raise self._abort("workflow_run_interrupted", key)
+            if state != "pending":
+                raise self._abort("replay_divergence", key)
+            seconds = max(0.0, wait.deadline_ms / 1000 - time.time())
+            with self._blocked_on(wake):
+                try:
+                    await asyncio.wait_for(wake.wait(), seconds)
+                except TimeoutError:
+                    pass
+            if self.fatal is not None:
+                raise self._abort(self.fatal, key)
+
+    @_busy
     async def agent(
         self,
         key: str,
@@ -309,9 +506,7 @@ class DurableSteps:
         runner = self._agent_runner
         if runner is None:
             raise self._abort("agent_backend_unavailable", key)
-        budget = max_attempts if max_attempts is not None else (
-            definition.retry.max_attempts if definition.retry else 1
-        )
+        budget = max_attempts if max_attempts is not None else definition.quota.max_attempts
         if not isinstance(budget, int) or isinstance(budget, bool) or budget < 1:
             raise self._abort("contract_invalid", key)
         if not isinstance(payload, BaseModel) or not isinstance(idempotent, bool):
@@ -355,11 +550,21 @@ class DurableSteps:
                     if used >= budget:
                         self._fail_step(key, "step_failed", None)
                         raise StepError("step_failed", key)
+                    refusal = self._run_budget_refusal(runner, definition.engine)
+                    if refusal is not None:
+                        self._fail_step(key, refusal, None)
+                        raise StepError(refusal, key)
                     attempt = self._attempt(key, model_id=definition.model)
                     used += 1
                 environment: AgentEnvironment | None = None
                 try:
-                    hint = {} if recover or not retry_hint else {"validation_errors": retry_hint}
+                    hint: dict[str, object] = {} if recover or not retry_hint else {"validation_errors": retry_hint}
+                    inherited = None if recover else prior_attempt_outcomes(
+                        self._journal.attempts(key), attempt,
+                        max_calls=getattr(runner, "max_prior_tool_calls", DEFAULT_PRIOR_TOOL_CALLS),
+                    )
+                    if inherited is not None:  # Passed only when set, like `validation_errors`.
+                        hint["prior_attempt_outcomes"] = inherited
                     if not recover and (definition.environment is not None or definition.skills):
                         # Journal what the attempt runs with before anything starts;
                         # a recovered attempt keeps the environment it was started with.
@@ -369,7 +574,7 @@ class DurableSteps:
                         self._journal_environment(attempt, definition, environment)
                     typed = await runner.invoke(
                         definition, checked, run_id=self._run_id,
-                        attempt_id=attempt, recover=recover, environment=environment, **hint,
+                        attempt_id=attempt, recover=recover, environment=environment, **hint,  # type: ignore[arg-type]
                     )
                     encoded = _encode_model(typed)
                     self._commit(key, encoded, attempt_id=attempt)
@@ -381,6 +586,7 @@ class DurableSteps:
                         self._journal.record_observations(
                             attempt, telemetry.model_dump_json(), outcome="committed",
                         )
+                        self._confirm_steers(attempt, telemetry)
                     except Exception:
                         pass
                     try:
@@ -415,6 +621,28 @@ class DurableSteps:
                         raise StepError(reason, key) from None
                     continue
 
+    def _run_budget_refusal(self, runner: IsolatedAgentRunner, engine: str) -> str | None:
+        """Why no new agent attempt may start under the run's budget, or None.
+
+        Checked before each new attempt against what the run's attempts reported.
+        shortcut: an attempt already running is never cut, so parallel steps can
+        overshoot by their running attempts; an attempt that reported nothing counts 0.
+        """
+        quota = self._quota
+        if quota is None or (quota.max_tokens is None and quota.max_cost_usd is None):
+            return None
+        measures = runner.usage_measures(engine)
+        if ((quota.max_tokens is not None and "tokens" not in measures)
+                or (quota.max_cost_usd is not None and "cost" not in measures)):
+            return "run_budget_unmeasurable"
+        usages = self._journal.usage()
+        tokens = sum((u.input_tokens or 0) + (u.output_tokens or 0) for u in usages)
+        cost = sum(u.cost_usd or 0.0 for u in usages)
+        if ((quota.max_tokens is not None and tokens >= quota.max_tokens)
+                or (quota.max_cost_usd is not None and cost >= quota.max_cost_usd)):
+            return "run_budget_exceeded"
+        return None
+
     def _journal_environment(
         self, attempt: str, definition: AgentDefinition[InputT, OutputT], environment: AgentEnvironment | None,
     ) -> None:
@@ -428,12 +656,18 @@ class DurableSteps:
         })
         self._journal.record_environment(attempt, encoded)
 
+    def _confirm_steers(self, attempt: str, telemetry: AttemptObservations) -> None:
+        """Steering messages the worker reported handed to its engine (Messages de guidage durables injectés dans une tentative d'agent en cours (steering mid-turn))."""
+        if telemetry.steers_applied and isinstance(self._journal, SteeringJournal):
+            self._journal.confirm_steers(attempt, telemetry.steers_applied)
+
     async def _cleanup_failed_agent(self, runner: IsolatedAgentRunner, key: str, attempt: str) -> None:
         # Collect before cleanup, while the failed remote attempt still exists.
         # A telemetry failure must not change the failure or retry decision.
         try:
             telemetry = await runner.observations(attempt)
             self._journal.record_observations(attempt, telemetry.model_dump_json(), outcome="failed")
+            self._confirm_steers(attempt, telemetry)
         except Exception:
             pass
         try:
@@ -471,7 +705,7 @@ class DurableSteps:
         cancellation and attempt capacity. Like a handler, the child is always
         re-executed on replay: its committed steps replay from the journal and
         a completed step returns the committed output. The child's own
-        ``run_timeout_ms`` is not applied: the parent deadline bounds it.
+        ``quota`` is not applied: the parent deadline and budget bound it.
         """
         if not isinstance(definition, WorkflowDefinition):
             raise self._abort("contract_invalid", key)
@@ -612,6 +846,14 @@ class ScopedSteps:
     async def sleep(self, key: str, ms: int) -> None:
         await self._parent.sleep(self._key(key), ms)
 
+    async def wait_for_event(
+        self, key: str, *, event_model: type[EventT], timeout_ms: int,
+        request: BaseModel | None = None,
+    ) -> Received[EventT] | TimedOut:
+        return await self._parent.wait_for_event(
+            self._key(key), event_model=event_model, timeout_ms=timeout_ms, request=request,
+        )
+
     async def workflow(
         self, key: str, definition: WorkflowDefinition[InputT, OutputT], payload: InputT,
         *, digest: str | None = None,
@@ -633,18 +875,27 @@ async def execute_workflow_run(
     definition: WorkflowDefinition[InputT, OutputT],
     agent_runner: IsolatedAgentRunner | None = None,
     capacity: asyncio.Semaphore | None = None,
+    *, event_waits: EventWaits | None = None,
 ) -> OutputT:
     """Execute one admitted workflow by replaying previously committed steps.
 
     One orchestrator owns the journal. A hard crash leaves in-flight code
     attempts unknown; idempotent steps can retry, non-idempotent steps become
     indeterminate.
+
+    A run that only waits for events is suspended: it raises `StepError`
+    `workflow_run_waiting`, with nothing left running. Call again once an event
+    or `WorkflowStore.wake_waiting` has moved the run back to `running`.
     """
+    if event_waits is not None and event_waits.store is not store:
+        raise ValueError("workflow_event_wait_store_mismatch")
     run = store.get_run(run_id)
     if run is None or definition.id != run.workflow_id:
         raise StepError("definition_unavailable")
     if run.status in _TERMINAL and run.status != "completed":
         raise StepError("workflow_not_active")
+    if run.status == "waiting":
+        raise StepError(RUN_WAITING)
     snap = store.get_submission(run.workflow_id, run.submission_id)
     if snap is None or snap.input_state != "available":
         raise StepError("workflow_payload_unavailable")
@@ -680,19 +931,31 @@ async def execute_workflow_run(
         raise StepError("replay_divergence")
 
     steps = DurableSteps(store, run_id, agent_runner, capacity,
-                         submission_id=run.submission_id)
+                         submission_id=run.submission_id, quota=definition.quota, event_waits=event_waits)
     context = WorkflowContext(
         input=typed_input, workflow_id=definition.id, version=definition.version,
         workflow_run_id=run_id, submission_id=run.submission_id, step=steps,
     )
+    task = asyncio.current_task()
+    steps._bind(task)
     try:
-        result = await definition.handler(context)
+        try:
+            result = await definition.handler(context)
+        except (Exception, asyncio.CancelledError):
+            if not steps.suspended:
+                raise
+        if steps.suspended:
+            if task is not None:
+                task.uncancel()
+            raise StepError(RUN_WAITING)
         if not steps.consumed():
             raise StepError(steps.fatal or "replay_divergence")
         validated = _model_value(definition.output_model, result)
         _finish(journal, "completed", _encode_model(validated), None)
         return validated
     except StepError as error:
+        if steps.suspended:
+            raise  # Not an outcome: the run is `waiting`.
         reason = steps.fatal or error.reason
         status = "indeterminate" if reason == "step_outcome_unknown" else "failed"
         _finish(journal, status, None, reason)
@@ -701,4 +964,6 @@ async def execute_workflow_run(
         reason = steps.fatal or "workflow_failed"
         _finish(journal, "failed", None, reason)
         raise StepError(reason) from None
+    finally:
+        steps._close()
     # BaseException/actual process death intentionally leaves a running run.
