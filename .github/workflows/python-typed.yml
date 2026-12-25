@@ -37,7 +37,7 @@ jobs:
         run: python -m pytest -q python_tests
 
   public-api:
-    # ARCHITECTURE.md rule 7: the public API evolves by extension only (no removal, no modification).
+    # The public API evolves by extension only (no removal, no modification).
     if: github.event_name == 'pull_request'
     runs-on: ubuntu-24.04
     timeout-minutes: 10

@@ -1,0 +1,29 @@
+name: Console UI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  merge_group:
+    types: [checks_requested]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  ui:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install the package used by the export and report contract tests
+        run: python -m pip install .
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Configuration UI tests
+        run: node --test ui/*.test.mjs

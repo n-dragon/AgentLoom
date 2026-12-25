@@ -6,6 +6,7 @@
 - `engine.steer_agent_attempt(...)` envoie un message à une tentative d'agent en cours, sans la relancer (Claude Code, Codex et ACP, sur option `steer=True`). Vérifié avec des agents simulés seulement pour Claude Code et Codex.
 - Une nouvelle tentative d'agent reçoit les appels d'outils de la tentative précédente qui a échoué (`prior_attempt_outcomes`).
 - Module `agentengine/improvement` : `improvement_workflow(...)` compare un candidat et une proposition sur des cas de test, et rend un verdict. L'hôte décide de l'adoption.
+- Console web facultative dans `ui/` : définitions, suivi des runs, serveur relié à plusieurs instances et assistant.
 - `record_submission(..., submission_id=...)` est idempotent : même identifiant et même entrée rendent la soumission existante.
 - Les rapports de runs et la CLI lisent via le port `WorkflowStore`, donc aussi avec un stockage fourni par l'hôte.
 - `worker.Containerfile` : image de base d'une tentative d'agent. L'hôte l'étend avec ses CLI. `examples/kubernetes/orchestrator-access.yaml` : droits Kubernetes limités à un namespace.

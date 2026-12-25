@@ -1,0 +1,40 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'; object-src 'none'; base-uri 'none'; form-action 'none'">
+  <title>AgentEngine</title>
+  <link rel="stylesheet" href="styles.css">
+  <script type="module" src="app.mjs"></script>
+</head>
+<body>
+  <aside class="sidebar">
+    <a class="brand" href="#overview"><span class="brand-icon" aria-hidden="true">AE</span><span>AgentEngine<small>Console</small></span></a>
+    <nav id="navigation" aria-label="Workspace navigation"></nav>
+    <div class="sidebar-bottom">
+      <span class="local-status" id="host-status"><i></i> <span id="host-label">Workspace</span></span>
+      <small id="host-description"></small>
+    </div>
+  </aside>
+  <main>
+    <header class="topbar"><div class="topbar-search"><input type="search" id="global-search" placeholder="Search definitions and runs…" aria-label="Search all concepts"></div><div class="actions" id="configuration-actions"><button id="import-button" class="button secondary">Import JSON</button><button id="export-button" class="button secondary">Export JSON</button><button id="python-button" class="button secondary">Export Python</button></div><button id="assistant-toggle" type="button" class="button primary" aria-controls="assistant" aria-expanded="false" hidden>Ask</button><input id="import-file" type="file" accept=".json,application/json" hidden><input id="run-report-file" type="file" accept=".json,application/json" hidden></header>
+    <div class="content">
+      <div id="notice" role="status" hidden></div>
+      <section id="workspace-view" aria-labelledby="page-title"></section>
+    </div>
+  </main>
+  <aside id="assistant" class="assistant-panel" aria-labelledby="assistant-title" hidden>
+    <header class="dialog-header"><h2 id="assistant-title">Assistant</h2><button id="close-assistant" type="button" class="icon-button" aria-label="Close assistant">×</button></header>
+    <div id="assistant-body" class="assistant-body"></div>
+  </aside>
+  <dialog id="editor" aria-labelledby="editor-title">
+    <form id="definition-form">
+      <header class="dialog-header"><div><p id="editor-category" class="eyebrow"></p><h2 id="editor-title"></h2></div><button id="close-editor" type="button" class="icon-button" aria-label="Close">×</button></header>
+      <div class="dialog-content" id="fields"></div>
+      <p class="form-error" id="form-error" role="alert" hidden></p>
+      <footer class="dialog-footer"><button id="cancel-editor" type="button" class="button secondary">Cancel</button><button type="submit" class="button primary" id="save-definition">Create</button></footer>
+    </form>
+  </dialog>
+</body>
+</html>

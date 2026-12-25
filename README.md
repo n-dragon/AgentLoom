@@ -66,6 +66,16 @@ engine = WorkflowAgentEngine(config, backend, secrets, environment_resolver=cata
 
 Les invariants sont décrits dans [`specs/README.md`](specs/README.md).
 
+## Console web
+
+[`ui/`](ui/README.md) est une console facultative, hors du paquet Python : créer et exporter des agents et des workflows, et suivre les runs, leurs étapes et leur coût. Sans dépendance ni build :
+
+```bash
+python -m http.server 8080 --bind 127.0.0.1 --directory ui
+```
+
+Un serveur (`ui/server`) la relie à des instances derrière un code d'accès, et un assistant (`ui/assistant`) répond aux questions sur les runs.
+
 ## Développement
 
 ```bash
